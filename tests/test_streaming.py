@@ -69,6 +69,31 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.collect(), b'onetwo')
             factory.assert_called_once()
 
+    async def test_buffer_releases_on_completion_and_cancellation(self):
+        self.engine.startup_buffer = 0.6
+        arrived = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def stream(text, receive):
+            receive(b'first')
+            arrived.set()
+            await finish.wait()
+
+        with patch.object(self.engine, 'stream', stream):
+            for cancel in (True, False):
+                arrived.clear()
+                speech = Speech(1, self.engine, '버퍼')
+                await asyncio.wait_for(arrived.wait(), 1)
+                self.assertFalse(speech.ready.is_set())
+                if cancel:
+                    await speech.close()
+                else:
+                    finish.set()
+                    await asyncio.wait_for(speech.task, 0.25)
+                    self.assertEqual(self.engine.startup_buffer, 0)
+                self.assertTrue(speech.ready.is_set())
+                self.assertTrue(speech._buffer_timer.cancelled())
+
     async def test_retry_empty_stream_then_success(self):
         async def stream(data):
             yield {'type': 'audio', 'data': data}
@@ -148,7 +173,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_corrupt_packet_restarts_generation(self):
         key = cache.cache_key(1, '안녕', self.engine.voice, self.engine.rate, self.engine.pitch)
         store = cache.audio_cache
-        store.put(key, b'stale', opus=True)
+        store.put(key, b'\x00\x03abc', opus=True)
         store._file.seek(0)
         store._file.write(b'wrong')
         async def stream():

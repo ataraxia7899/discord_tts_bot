@@ -36,13 +36,19 @@ def mean_ms(values) -> str:
 class PlaybackMetrics:
     def __init__(self):
         self.total = self.hits = self.opus = self.failed = 0
+        self.late = 0
+        self.max_gap = 0.0
         self.wait = deque(maxlen=128)
         self.generation = deque(maxlen=128)
         self.encoding = deque(maxlen=128)
         self.total_delay = deque(maxlen=128)
         self.last = 0.0
+        self.previous_throttled = None
 
-    def observe(self, speech, first_packet: float | None) -> None:
+    def observe(self, speech, first_packet: float | None, clock=None) -> None:
+        if clock is not None:
+            self.late += clock.late
+            self.max_gap = max(self.max_gap, clock.max_gap)
         self.total += 1
         self.hits += int(speech.cache_hit)
         self.opus += int(speech.opus is not None)
@@ -60,14 +66,21 @@ class PlaybackMetrics:
             self.last = now
             samples = sorted(self.total_delay)
             p95 = f'{1000 * samples[ceil(0.95 * len(samples)) - 1]:.0f}' if samples else 'N/A'
+            throttled = throttled_count()
+            delta = 'N/A'
+            if throttled.isdigit():
+                if self.previous_throttled is not None:
+                    delta = str(max(0, int(throttled) - self.previous_throttled))
+                self.previous_throttled = int(throttled)
             logger.info(
                 'TTS 누적 %d건, 실패 %d건 (%.1f%%), 캐시 %.1f%% (MP3 %d건, Opus %d건), '
                 '최근 평균(ms) 대기 %s, 합성 첫 수신(제한 대기 포함) %s, 인코딩 첫 패킷 %s, '
-                '메시지 수신부터 첫 패킷까지 %s (p95 %s), cgroup 메모리 %s (최대 %s), CPU 제한 누적 %s',
+                '패킷 지연(60ms 초과) 누적 %d건, 최대 간격 %.1fms, '
+                '메시지 수신부터 첫 패킷까지 %s (p95 %s), cgroup 메모리 %s (최대 %s), CPU 제한 누적 %s (직전 기록 이후 %s)',
                 self.total, self.failed, self.failed * 100 / self.total, self.hits * 100 / self.total,
                 self.hits - self.opus, self.opus, mean_ms(self.wait), mean_ms(self.generation),
-                mean_ms(self.encoding), mean_ms(samples), p95, memory_usage(), memory_usage(peak=True),
-                throttled_count(),
+                mean_ms(self.encoding), self.late, self.max_gap * 1000, mean_ms(samples), p95,
+                memory_usage(), memory_usage(peak=True), throttled, delta,
             )
 
 

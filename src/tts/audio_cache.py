@@ -74,8 +74,7 @@ class AudioCache:
         try:
             self._file.seek(clip.offset)
             data = self._file.read(clip.length)
-            if (len(data) == clip.length and crc32(data) == clip.checksum
-                    and (not clip.opus or self._valid_packets(data))):
+            if len(data) == clip.length and crc32(data) == clip.checksum:
                 self._clips.move_to_end(key)
                 return data
             logger.warning("손상된 음성 캐시 항목을 제거합니다.")
@@ -89,6 +88,9 @@ class AudioCache:
         if key is None or not data or len(data) > MAX_CLIP_BYTES:
             return
         if key in self._clips and (not opus or self.has_opus(key)):
+            return
+        # 패킷 구조는 저장 시 한 번, 디스크 손상은 읽을 때마다 CRC로 확인합니다.
+        if opus and not self._valid_packets(data):
             return
         previous = self._clips.pop(key, None)
         if previous is None and len(self._clips) >= MAX_ENTRIES:

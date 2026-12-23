@@ -84,6 +84,17 @@ class RecoveryTests(unittest.TestCase):
             cfg.set_pitch(1, '+25Hz')
         self.assertEqual(self.path.read_text(), '{')
 
+    def test_unchanged_setting_preserves_backup_and_checks_external_changes(self):
+        cfg = self.load()
+        cfg.set_guild_settings(1, 123)
+        cfg.set_speed(1, '+25%')
+        with patch.object(cfg, '_atomic_write') as write:
+            cfg.set_speed(1, '+25%')
+            write.assert_not_called()
+            self.path.write_text('{}')
+            with self.assertRaises(SettingsSaveError):
+                cfg.set_speed(1, '+25%')
+
     def test_disk_full_and_channel_deleted_after_rebind(self):
         cfg = self.load()
         cfg.set_guild_settings(1, 2)

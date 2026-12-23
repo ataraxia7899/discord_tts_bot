@@ -181,8 +181,9 @@ def register_commands(bot):
         
         if not await save_config(interaction, lambda: config.set_voice(guild_id, voice.value)):
             return
-        invalidate_engine_cache(guild_id)
-        
+        if settings.get("voice") != voice.value:
+            invalidate_engine_cache(guild_id)
+
         display_name = get_display_name(voice.value, VOICE_NAMES)
         embed = discord.Embed(
             title="🎤 음성 변경",
@@ -214,8 +215,9 @@ def register_commands(bot):
         
         if not await save_config(interaction, lambda: config.set_speed(guild_id, speed.value)):
             return
-        invalidate_engine_cache(guild_id)
-        
+        if settings.get("speed") != speed.value:
+            invalidate_engine_cache(guild_id)
+
         display_name = get_display_name(speed.value, SPEED_NAMES)
         embed = discord.Embed(
             title="⚡ 속도 변경",
@@ -247,8 +249,9 @@ def register_commands(bot):
         
         if not await save_config(interaction, lambda: config.set_pitch(guild_id, pitch.value)):
             return
-        invalidate_engine_cache(guild_id)
-        
+        if settings.get("pitch") != pitch.value:
+            invalidate_engine_cache(guild_id)
+
         display_name = get_display_name(pitch.value, PITCH_NAMES)
         embed = discord.Embed(
             title="🎵 피치 변경",
@@ -360,6 +363,10 @@ def register_commands(bot):
         if not await save_config(interaction, lambda: config.set_read_username(guild_id, not current)):
             return
         
+        state = playback_states.get(guild_id)
+        if state:
+            state.last_speaker = None
+            state.drop_generation()
         new_status = "켜짐" if not current else "꺼짐"
         embed = discord.Embed(
             title="👤 작성자 읽기",

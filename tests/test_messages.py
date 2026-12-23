@@ -285,6 +285,75 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.state.worker, 1)
         self.assertEqual(self.played, ['철수 님, 안녕', '안녕', '철수 님, 안녕'])
 
+    async def test_failed_playback_restores_name_even_if_prefetched(self):
+        async def fail_once(voice, speech):
+            self.played.append(speech.chunks.get_nowait().decode())
+            self.started.set()
+            await self.release.wait()
+            return len(self.played) > 1
+
+        with patch.object(handler, 'play_audio', fail_once):
+            await self.bot.on_message(self.msg('실패'))
+            await asyncio.wait_for(self.started.wait(), 1)
+            await self.bot.on_message(self.msg('다음', 11))
+            await self.state.generation.task
+            self.assertEqual(self.streamed[-1], '다음')
+            self.release.set()
+            await asyncio.wait_for(self.state.worker, 1)
+        self.assertEqual(self.played, ['철수 님, 실패', '철수 님, 다음'])
+
+    async def test_name_toggle_applies_to_prefetched_reply_and_queued_edit(self):
+        await self.bot.on_message(self.msg('시작'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        reply = self.msg('답변', 11)
+        reply.reference = NS(resolved=NS(author=NS(id=3, display_name='영희')))
+        await self.bot.on_message(reply)
+        await self.state.generation.task
+        await self.bot.on_message(self.msg('변경 전', 12, 2))
+        await self.bot.on_raw_message_edit(NS(guild_id=11, data={'content': '수정'}, message_id=12,
+                                              message=self.msg('수정', 12, 2)))
+        self.assertEqual(self.streamed[-1], '영희 님에게 답장, 답변')
+        self.config.get_read_username = lambda _: False
+        self.state.drop_generation()
+        self.release.set()
+        await asyncio.wait_for(self.state.worker, 1)
+        self.assertEqual(self.played, ['철수 님, 시작', '답변', '수정'])
+
+    async def test_engine_change_replaces_only_unplayed_audio(self):
+        self.config.get_read_username = lambda _: False
+        await self.bot.on_message(self.msg('시작'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        await self.bot.on_message(self.msg('대기', 11))
+        await self.state.generation.task
+
+        async def changed(text, receive):
+            receive(('새 음성 ' + text).encode())
+
+        self.engine.voice = 'new'
+        self.engine.stream = changed
+        self.config.get_read_username = lambda _: True
+        handler.invalidate_engine_cache(11)
+        self.release.set()
+        await asyncio.wait_for(self.state.worker, 1)
+        self.assertEqual(self.played, ['시작', '새 음성 철수 님, 대기'])
+
+    async def test_deleted_waiter_does_not_block_cached_playback(self):
+        slot = asyncio.Semaphore(0)
+        cached = handler.Speech(11, self.engine, '철수 님, 캐시')
+        await cached.task
+        audio_cache.put(cached.key, b'\x00\x01a', opus=True)
+        with patch.object(handler, 'FFMPEG_SLOT', slot), patch.object(handler, 'play_audio', AsyncMock()) as play:
+            await self.bot.on_message(self.msg('삭제'))
+            async with asyncio.timeout(1):
+                while not self.state.slot_waiter:
+                    await asyncio.sleep(0)
+            await self.bot.on_message(self.msg('캐시', 11))
+            await self.bot.on_raw_message_delete(NS(guild_id=11, message_id=10))
+            await asyncio.wait_for(self.state.worker, 1)
+            self.assertEqual(play.await_count, 1)
+            self.assertEqual(play.await_args.args[1].opus, b'\x00\x01a')
+            self.assertTrue(slot.locked())
+
     async def test_skip_deleted_message_waiting_for_ffmpeg(self):
         slot = asyncio.Semaphore(0)
         with patch.object(handler, 'FFMPEG_SLOT', slot):
