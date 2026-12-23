@@ -17,6 +17,7 @@ from .base import TTSEngine
 logger = logging.getLogger(__name__)
 _generation_semaphore = asyncio.Semaphore(1)
 _cooldown_until = 0.0
+_outage_count = 0
 MAX_RETRIES = 3
 BASE_RETRY_DELAY = 2.0
 MAX_RETRY_DELAY = 30.0
@@ -66,7 +67,7 @@ class EdgeTTSEngine(TTSEngine):
         await self._request(text, on_audio)
 
     async def _request(self, text: str, target: Path | Callable[[bytes], None]) -> None:
-        global _cooldown_until
+        global _cooldown_until, _outage_count
         started = False
         # 429와 최종 실패에는 공통 대기시간을 둡니다. 개별 연결 재시도는 슬롯 밖에서 기다립니다.
         for attempt in range(MAX_RETRIES + 1):
@@ -94,6 +95,7 @@ class EdgeTTSEngine(TTSEngine):
                                         idle.reschedule(loop.time() + AUDIO_IDLE_TIMEOUT)
                             if not started:
                                 raise NoAudioReceived("TTS returned no audio data")
+                    _outage_count = 0
                     return
                 except (aiohttp.ClientError, TimeoutError, NoAudioReceived) as error:
                     status = getattr(error, "status", None)
@@ -115,7 +117,9 @@ class EdgeTTSEngine(TTSEngine):
                         )
                     # 전달한 음성을 처음부터 다시 재생하지 않습니다.
                     if not started and attempt == MAX_RETRIES and status != 429:
-                        _cooldown_until = max(_cooldown_until, loop.time() + OUTAGE_COOLDOWN)
+                        wait = OUTAGE_COOLDOWN * (2 ** _outage_count)
+                        _outage_count = min(2, _outage_count + 1)
+                        _cooldown_until = max(_cooldown_until, loop.time() + wait)
                     if started or attempt == MAX_RETRIES:
                         raise
                     logger.warning(

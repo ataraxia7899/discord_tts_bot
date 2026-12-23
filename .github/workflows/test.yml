@@ -22,3 +22,6 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - name: Verify non-root Docker runtime and FFmpeg
         run: docker build -t discord-tts-bot:test .
+      - name: Run 1000 offline playbacks under CPU and memory limits
+        run: |
+          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/stress_playback.py

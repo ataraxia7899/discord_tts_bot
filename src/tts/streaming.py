@@ -1,6 +1,7 @@
 """Edge TTS 수신 작업과 discord.py의 FFmpeg 입력 스레드를 연결합니다."""
 import asyncio
 import logging
+import subprocess
 from time import perf_counter
 from queue import SimpleQueue
 from threading import Lock
@@ -17,8 +18,13 @@ MAX_AUDIO_BYTES = 512 * 1024
 class Speech:
     """한 메시지의 MP3 조각을 순서대로 전달합니다. 빈 바이트는 EOF입니다."""
 
-    def __init__(self, guild_id: int, engine: EdgeTTSEngine, text: str):
+    def __init__(self, guild_id: int, engine: EdgeTTSEngine, text: str, *,
+                 message_id=None, received=None):
         self.started = perf_counter()
+        self.received = received if received is not None else self.started
+        self.first_audio = self.encoder_started = None
+        self.guild_id = guild_id
+        self.message_id = message_id
         self.key = cache_key(guild_id, text, engine.voice, engine.rate, engine.pitch)
         self.opus = None
         self.complete = False
@@ -33,6 +39,8 @@ class Speech:
             return
         if self.size + len(data) > MAX_AUDIO_BYTES:
             raise ValueError("TTS 음성 크기 제한 초과")
+        if self.size == 0 and not self.cache_hit:
+            self.first_audio = perf_counter()
         self.size += len(data)
         self.chunks.put(data)
         self.ready.set()
@@ -59,7 +67,7 @@ class Speech:
             await engine.stream(text, receive)
             self.complete = True
             if self.size <= MAX_CLIP_BYTES:
-                audio_cache.put(key, clip)
+                audio_cache.put(self.key, clip, guild_id=guild_id, message_id=self.message_id)
         except Exception as error:
             # WebSocket 예외에는 인증 정보가 포함된 요청 주소가 들어갈 수 있습니다.
             logger.error("TTS 수신 실패: guild_id=%s, error=%s, status=%s",
@@ -67,6 +75,10 @@ class Speech:
         finally:
             self.chunks.put(b'')
             self.ready.set()
+
+    def forget(self):
+        audio_cache.discard(self.key)
+        self.key = None
 
     def refresh_opus(self) -> None:
         # 미리 받은 MP3가 앞 문장의 재생 중 Opus로 교체된 경우도 활용합니다.
@@ -112,7 +124,7 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         super().__init__(
             speech.chunks, pipe=True, executable=executable, bitrate=64,
             before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
-            options="-threads 1 -page_duration 20000 -flush_packets 1",
+            options="-threads 1 -compression_level 5 -page_duration 20000 -flush_packets 1",
         )
 
     def _pipe_writer(self, chunks: SimpleQueue[bytes]) -> None:
@@ -130,6 +142,16 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
             if not self._stopped:
                 logger.warning("FFmpeg 입력 파이프 종료", exc_info=True)
 
+    def _kill_process(self) -> None:
+        # discord.py 기본 구현의 무기한 communicate() 대신 종료 시간을 제한합니다.
+        process = self._process
+        try:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            logger.error("FFmpeg 종료 확인 실패 (%s)", type(error).__name__)
+
     def cleanup(self) -> None:
         # Discord의 재생 스레드와 /clear가 동시에 정리를 요청할 수 있습니다.
         with self._cleanup_lock:
@@ -138,9 +160,8 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
             self._chunks.put(b'')
             process = self._process
             super().cleanup()
-            # 닫힌 stdin 때문에 discord.py의 communicate()가 일찍 끝날 수 있습니다.
-            process.wait()
-            process.stdout.close()
+            if process.poll() is not None:
+                process.stdout.close()
 
     def read(self) -> bytes:
         packet = super().read()

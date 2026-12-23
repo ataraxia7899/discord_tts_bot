@@ -7,20 +7,34 @@ WORDS = {
     'afk': '에이에프케이', 'gg': '지지', 'ggez': '지지이지', 'lol': '롤',
     'fps': '에프피에스', 'discord': '디스코드', 'steam': '스팀',
     'youtube': '유튜브', 'gpt': '지피티', 'fhd': '에프에이치디',
+    'ssd': '에스에스디', 'hdd': '에이치디디', 'wi-fi': '와이파이', 'wifi': '와이파이',
+    'qhd': '큐에이치디', 'uhd': '유에이치디', 'usb': '유에스비', 'hdmi': '에이치디엠아이',
+    'pubg': '배틀그라운드', 'valorant': '발로란트', 'minecraft': '마인크래프트',
+    'rtx': '알티엑스', 'gtx': '지티엑스',
     'cpu': '씨피유', 'gpu': '지피유', 'ram': '램',
 }
 UNITS = {'원': '원', '년': '년', '분': '분', '초': '초', 'hz': '헤르츠', 'ms': '밀리초',
          'gb': '기가바이트', 'mb': '메가바이트', 'tb': '테라바이트', 'mbps': '메가비피에스',
          'fps': '에프피에스', '%': '퍼센트', '도': '도', 'km': '킬로미터', '일': '일',
-         '월': '월', 'kg': '킬로그램', 'ghz': '기가헤르츠', '만 원': '만 원'}
+         '월': '월', 'kg': '킬로그램', 'ghz': '기가헤르츠', '만 원': '만 원',
+         'mm': '밀리미터', 'cm': '센티미터', 'ml': '밀리리터', 'km/h': '킬로미터 퍼 아워',
+         '층': '층', '등': '등', '박': '박', '배속': '배속', '킬': '킬', '데스': '데스',
+         '연승': '연승', '연패': '연패', '인분': '인분', '렙': '레벨', '핑': '핑'}
 DIGITS = '영일이삼사오육칠팔구'
 HOURS = ('열두', '한', '두', '세', '네', '다섯', '여섯', '일곱', '여덟', '아홉', '열', '열한')
 WORD = re.compile(r'(?<![A-Za-z])(' + '|'.join(WORDS) + r')(?![A-Za-z])', re.I | re.ASCII)
 QUANTITY = re.compile(
     r'(?<![\d.,])(-?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*('
-    + '|'.join(UNITS) + r')(?![a-z])', re.I | re.ASCII)
+    + '|'.join(sorted(UNITS, key=len, reverse=True)) + r')(?![a-z])', re.I | re.ASCII)
 MATCHUP = re.compile(r'(?<!\d)(\d+)\s*(?:ㄷ|vs|v)\s*(\d+)', re.I | re.ASCII)
-CLOCK = re.compile(r'(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])')
+CLOCK = re.compile(
+    r'(?<![\d:])(?:(오전|오후|스코어|점수|결과)\s*)?(\d{1,3}):(\d{1,3})(?![\d:])')
+KOREAN_CLOCK = re.compile(
+    r'(?<![\d.,])(?:(오전|오후)\s*)?([01]?\d|2[0-3])\s*시(?!간)(?:\s*([0-5]?\d)\s*분)?')
+COUNTERS = '명|개|판|번|마리|잔|살|시간'
+RANGE = re.compile(r'(?<![\d.,])(\d{1,9})\s*[~∼–-]\s*(\d{1,9})\s*('
+                   + COUNTERS + r'|분|초|시|일|%|도|만원|원|킬|렙|핑)')
+SCORE_SUFFIX = re.compile(r'\s*(?:승|패|이겼|졌|동점|스코어|역전|(?:으로|로)\s*(?:승|패|이겼|졌|이김|짐|끝|역전))')
 TIMESTAMP = re.compile(r'<t:(-?\d{1,13})(?::([tTdDfFR]))?>')
 
 
@@ -72,17 +86,16 @@ def quantity(match: re.Match) -> str:
     prefix = ('영하 ' if unit == '도' else '마이너스 ') if negative else ''
     if unit == '월' and whole in ('6', '10') and not fraction:
         return '유월' if whole == '6' else '시월'
+    if unit in ('분', '초') and len(whole) == 2 and not fraction:
+        whole = str(int(whole))
     spoken = number(whole)
     if fraction:
         spoken += ' 점 ' + digit_sequence(fraction)
     return f'{prefix}{spoken} {UNITS[unit.lower()]}'
 
 
-def count(match: re.Match) -> str:
-    raw, unit = match.groups()
+def count(raw: str, unit: str) -> str:
     n = int(raw)
-    if unit == '시' and n <= 23:
-        return clock(n, 0)
     if n == 20:
         spoken = '스무'
     elif 1 <= n <= 99 and not raw.startswith('0'):
@@ -93,19 +106,68 @@ def count(match: re.Match) -> str:
     return spoken + ' ' + unit
 
 
+def time_or_score(match: re.Match) -> str:
+    hint, left, right = match.groups()
+    a, b = int(left), int(right)
+    valid_time = a < 24 and b < 60 and len(right) == 2 and len(left) <= 2
+    if hint in ('오전', '오후') or (valid_time and not hint and not
+            SCORE_SUFFIX.match(match.string, match.end())):
+        if not valid_time:
+            return match[0]
+        return spoken_time(hint, a, b)
+    prefix = hint + ' ' if hint else ''
+    return prefix + number(str(a)) + ' 대 ' + number(str(b))
+
+
+def spoken_time(period, hour, minute):
+    if period == '오후' and hour == 12:
+        return '낮 ' + clock(hour, minute)
+    if period and 1 <= hour <= 12:
+        return period + ' ' + clock(hour, minute)
+    return clock(hour, minute)
+
+
+def spoken_range(match: re.Match) -> str:
+    a, b, unit = match.groups()
+    if unit in COUNTERS.split('|'):
+        combined = {('1', '2'): '한두', ('2', '3'): '두세', ('3', '4'): '서너'}.get((a, b))
+        if combined:
+            return combined + ' ' + unit
+        return count(a, unit) + '에서 ' + count(b, unit)
+    if unit == '시' and int(a) < 24 and int(b) < 24:
+        return clock(int(a), 0) + '에서 ' + clock(int(b), 0)
+    if unit == '%':
+        return number(a) + '에서 ' + number(b) + ' 퍼센트'
+    label = UNITS.get(unit, unit)
+    return number(a) + ' ' + label + '에서 ' + number(b) + ' ' + label
+
+
+def money(match: re.Match) -> str:
+    whole, fraction = match.groups()
+    won = int(whole.replace(',', '')) * 10000 + int((fraction or '').ljust(4, '0'))
+    return re.sub(r'만(?=.)', '만 ', number(str(won))) + ' 원'
+
+
 def pronounce(text: str) -> str:
     text = re.sub(r'(?<![a-zA-Z0-9])4[kK](?![a-zA-Z0-9])', '포케이', text)
+    text = re.sub(r'(?<![a-z])(rtx|gtx)\s*(\d{3,4})(?!\d)',
+                  lambda m: WORDS[m[1].lower()] + ' ' + digit_sequence(m[2]).replace(' ', '').replace('영', '공'),
+                  text, flags=re.I | re.ASCII)
     text = re.sub(r'(?<!\d)0\d{1,2}-\d{3,4}-\d{4}(?!\d)', lambda m: digit_sequence(m[0]), text)
-    text = re.sub(r'(방\s*번호|방\s*코드|인증\s*번호)\s*[:：]?\s*(\d+)',
+    text = re.sub(r'(방\s*번호|방\s*코드)\s*[:：]?\s*(\d+)',
                   lambda m: m[1] + ' ' + digit_sequence(m[2]), text)
     text = re.sub(r'(?<!\d)(\d{4})[-/.](1[0-2]|0?[1-9])[-/.](3[01]|[12]\d|0?[1-9])(?!\d)',
                   lambda m: f'{m[1]}년 {int(m[2])}월 {int(m[3])}일', text)
-    text = re.sub(r'(?<![\d:])(\d{1,3}):(\d{1,3})(?![\d:])(?=\s*(?:으로|로|승|패|이겼|졌|동점|스코어))',
-                  lambda m: number(m[1]) + ' 대 ' + number(m[2]), text)
+    text = re.sub(r'(?<=\d)\s*(?:°[cC]|℃)', '도', text)
+    text = RANGE.sub(spoken_range, text)
+    text = re.sub(r'(?<![\d.,])(\d{1,8}|\d{1,3}(?:,\d{3}){1,2})(?:\.(\d{1,4}))?\s*만\s*원', money, text)
+    text = re.sub(r'(?<!\d)(\d{1,4})(?=억|천만\s*원)', lambda m: number(m[1]), text)
+    text = re.sub(r'천만\s*원', '천만 원', text)
     text = MATCHUP.sub(lambda m: number(m[1]) + '대' + number(m[2]), text)
-    text = CLOCK.sub(lambda m: clock(int(m[1]), int(m[2])), text)
-    text = re.sub(r'(?<![\d.,])(\d{1,2})\s*(명|개|판|번|마리|잔|살|시간|시(?!간))', count, text)
-    text = re.sub(r'(?<=\d)(분|시간|시|초)(?=\d)', r'\1 ', text)
+    text = CLOCK.sub(time_or_score, text)
+    text = KOREAN_CLOCK.sub(lambda m: spoken_time(m[1], int(m[2]), int(m[3] or 0)), text)
+    text = re.sub(r'(?<=\d)(분|시간|시|초|박)(?=\d)', r'\1 ', text)
+    text = re.sub(r'(?<![\d.,])(\d{1,3})\s*(' + COUNTERS + ')', lambda m: count(m[1], m[2]), text)
     text = QUANTITY.sub(quantity, text)
     text = re.sub(r'(?<![\d.,])\d{1,3}(?:,\d{3})+(?![\d.,])', lambda m: number(m[0]), text)
     text = WORD.sub(lambda m: WORDS[m[1].lower()], text)

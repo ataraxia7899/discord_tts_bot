@@ -17,9 +17,22 @@ from .pronunciation import TIMESTAMP, pronounce, timestamp
 
 # 정규식 패턴 (모듈 레벨에서 컴파일하여 성능 향상)
 URL_PATTERN = re.compile(
-    r'(?<![\w@])(?:https?://|www\.|(?:[\w-]+\.)+(?:com|net|org|kr|io|gg|me|tv|co|dev|be)(?=/|\s|$))[^\s<>]*',
+    r'(?:https?://|(?<![\w@])(?:www\.|(?:[\w-]+\.)+(?:com|net|org|kr|io|gg|me|tv|co|dev|be)(?=/|\s|$)))[^\s<>]*',
     re.IGNORECASE,
 )
+# 민감한 값이 일부라도 남지 않도록 해당 메시지 전체를 합성 대상에서 제외합니다.
+SECRET = re.compile(
+    r'(?:인증\s*(?:번호|코드)|비밀\s*번호|비번|일회용\s*암호|(?:password|otp|passcode|api[_ -]?key)\b)'
+    r'(?:는|은|가|이)?[\s:*＝=\x60_-]+[^\s?!]'
+    r'|(?:discord(?:app)?\.com/api/(?:v\d+/)?webhooks/|mfa\.[\w-]{20,})'
+    r'|(?:[a-z0-9_-]{20,30}\.[a-z0-9_-]{6}\.[a-z0-9_-]{20,})'
+    r'|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{20,}'
+    r'|(?:인증\s*(?:번호|코드)|비밀\s*번호|비번|otp)(?:는|은|가|이)?\d+',
+    re.I,
+)
+EMOJI_WORDS = {'😂': '웃음', '🤣': '웃음', '😭': '엉엉', '👍': '좋아요', '❤': '하트',
+               '😀': '웃음', '😊': '미소', '🔥': '불', '👏': '박수', '🎉': '축하', '👎': '싫어요'}
+EMOJI_RUN = re.compile('([' + ''.join(EMOJI_WORDS) + r'])\1*')
 DISCORD_EMOJI_PATTERN = re.compile(r'<a?:(\w+):\d+>')
 SPOILER_PATTERN = re.compile(r'\|\|.*?(?:\|\||\Z)', re.S)
 KOREAN_CONTENT_PATTERN = re.compile(r'[가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]')
@@ -124,7 +137,10 @@ KOREAN_ABBREVIATIONS: Dict[str, str] = {
     'ㅈㅂ': '제발',
     'ㅉㅉ': '쯧쯧',
     'ㄴㄱ': '누구',
-    'ㄹㅇㅋㅋ': '레알키키',
+    'ㄱㄴ': '가능',
+    'ㅆㄱㄴ': '쌉가능',
+    'ㅈㄱㅊㅇ': '정글 차이',
+    'ㅁㄷㅊㅇ': '미드 차이',
 }
 
 # 특수기호 변환 (초성 약어 처리와 별도로 동작)
@@ -168,8 +184,12 @@ def normalize(text: str) -> str:
 
 
 def display_name(text: str) -> str:
-    text = re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9 ]+', ' ', normalize(text))
-    return preprocess_text(text) or '사용자'
+    text = normalize(text)
+    if SECRET.search(text):
+        return '사용자'
+    text = re.sub(r'^\s*\[[^\]\n]{1,10}\]\s*(?=\S)', '', text)
+    text = re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9 ]+', ' ', text).strip()[:16]
+    return (preprocess_text(text) or '사용자')[:16].rstrip()
 
 
 def shorten_repeated_chars(text: str, max_repeat: int = 3) -> str:
@@ -207,7 +227,12 @@ def process_urls(text: str) -> str:
             return '이미지'
         return '링크'
     
-    return URL_PATTERN.sub(replace_url, text)
+    def label(match):
+        # 쉼표 뒤 일반 채팅은 남기고 쿼리 문자열은 읽지 않습니다.
+        url = match[0]
+        suffix = re.search(r'[,，](?=[가-힣])', url) if '?' not in url else None
+        return ' ' + replace_url(match) + ' ' + (url[suffix.end():] if suffix else '')
+    return URL_PATTERN.sub(label, text).strip()
 
 
 def process_discord_emoji(text: str) -> str:
@@ -226,6 +251,8 @@ def _jamo(match: re.Match) -> str:
     block = match[0]
     if block in KOREAN_ABBREVIATIONS:
         return KOREAN_ABBREVIATIONS[block]
+    if block == 'ㄷㄷㄷ':
+        return '덜덜덜'
     if re.fullmatch(r'ㅂ{3,}', block):
         return '바이바이'
     if re.fullmatch(r'(?:[ㄱ-ㅎ][ㅏ-ㅣ])+', block):
@@ -295,6 +322,9 @@ def remove_code_blocks(text: str) -> str:
 
 def remove_markdown(text: str) -> str:
     """마크다운 장식 문자를 제거합니다."""
+    # 마크다운을 지울 때 범위와 양쪽 숫자를 붙이지 않습니다.
+    text = re.sub(r'(?<=\d)(\s*)~(?=\s*\d)', r'\1∼', text)
+    text = re.sub(r'(?<=\d)[*_~\\]+(?=\d)', ' ', text)
     return MARKDOWN_PATTERN.sub('', text)
 
 
@@ -308,13 +338,20 @@ def process_special_chars(text: str) -> str:
 def preprocess_text(text: str) -> Optional[str]:
     if not text:
         return None
-    text = remove_code_blocks(process_spoiler(normalize(text)))
+    text = normalize(text)
+    if SECRET.search(text):
+        return None
+    text = remove_code_blocks(process_spoiler(text))
     text = re.sub(r'(?m)^[ \t]*(?:#{1,6}|>{1,3}|[-+*])\s+', '', text)
     text = re.sub(r'\[([^\]\n]+)\]\(https?://[^\s)]+\)', r'\1', text)
-    text = re.sub(r'<(https?://[^\s<>]+)>', r'\1', text)
-    text = text.translate(str.maketrans({'😂': ' 웃음 ', '🤣': ' 웃음 ', '😭': ' 엉엉 ', '👍': ' 좋아요 ', '❤': ' 하트 '}))
+    text = re.sub(r'<(https?://[^\s<>]+)>', r' \1 ', text)
+    text = re.sub('[🏻-🏿\u20e3]', '', text)
+    text = EMOJI_RUN.sub(lambda m: ' ' + EMOJI_WORDS[m[1]] + ' ', text)
+    text = re.sub(r'(<a?:\w+:\d+>)(?:\s*\1)+', r'\1', text)
     text = TIMESTAMP.sub(timestamp, text)
     text = process_mentions(process_urls(text))
+    # 비공개·링크·시각 구간을 모두 처리한 뒤에만 긴 입력의 연산량을 줄입니다.
+    text = ' '.join(text.split())[:4096]
     text = remove_markdown(process_discord_emoji(text))
     text = shorten_repeated_chars(text)
     text = pronounce(expand_double_consonants(text))

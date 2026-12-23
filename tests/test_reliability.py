@@ -32,6 +32,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         engine._generation_semaphore = asyncio.Semaphore(1)
         engine._cooldown_until = 0.0
+        engine._outage_count = 0
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.filename = str(Path(self.directory.name) / 'audio.mp3')
@@ -502,12 +503,14 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                     set_voice=Mock(side_effect=SettingsSaveError()))
         tree = self.register(config)
         interaction = self.interaction()
+        interaction.response.is_done = lambda: interaction.response.defer.await_count > 0
         await tree.get_command('voice').callback(
             interaction, discord.app_commands.Choice(name='voice', value='voice')
         )
-        args = interaction.response.send_message.call_args
+        interaction.response.defer.assert_awaited_once()
+        args = interaction.followup.send.call_args
         self.assertIn('저장하지 못했습니다', args.args[0])
-        interaction.followup.send.assert_not_awaited()
+        interaction.response.send_message.assert_not_awaited()
 
     async def test_leave_cancels_work_before_disconnecting(self):
         tree = self.register(NS())

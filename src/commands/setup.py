@@ -94,6 +94,9 @@ def server_command(callback):
         if not interaction.guild or not interaction.guild_id:
             await interaction.response.send_message("서버에서만 사용할 수 있습니다.", ephemeral=True)
             return
+        # 잠금 대기나 디스크 동기화 중에도 Discord의 최초 응답 제한을 지킵니다.
+        if callback.__name__ in {'setup', 'voice_cmd', 'speed_cmd', 'pitch_cmd', 'readname'}:
+            await interaction.response.defer(thinking=True, ephemeral=callback.__name__ != 'setup')
         async with _locks.setdefault(interaction.guild_id, asyncio.Lock()):
             if callback.__name__ in ('leave', 'clear'):
                 client = interaction.guild.voice_client
@@ -131,7 +134,6 @@ def register_commands(bot):
         if settings:
             if not await save_config(interaction, lambda: config.remove_guild_settings(guild_id)):
                 return
-            await interaction.response.defer(thinking=True)
             await clear_playback(guild_id, interaction.guild.voice_client)
             invalidate_engine_cache(guild_id)
             
@@ -154,7 +156,7 @@ def register_commands(bot):
             embed.add_field(name="채널", value=f"#{interaction.channel.name}", inline=True)
             embed.add_field(name="음성", value=config.get_voice(guild_id), inline=True)
             embed.set_footer(text="💡 /voice, /speed, /status 명령어로 설정 변경")
-            await interaction.response.send_message(embed=embed)
+            await interaction.followup.send(embed=embed)
     
     # /voice - Edge TTS 음성 선택
     @bot.tree.command(name="voice", description="TTS 음성을 변경합니다.")
@@ -174,7 +176,7 @@ def register_commands(bot):
                 description="먼저 `/setup` 명령어로 TTS를 활성화해주세요.",
                 color=discord.Color.orange()
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
             return
         
         if not await save_config(interaction, lambda: config.set_voice(guild_id, voice.value)):
@@ -187,7 +189,7 @@ def register_commands(bot):
             description=f"음성이 **{display_name}**으로 변경되었습니다.",
             color=discord.Color.blue()
         )
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
     
     # /speed - TTS 속도 조절
     @bot.tree.command(name="speed", description="TTS 말하기 속도를 변경합니다.")
@@ -207,7 +209,7 @@ def register_commands(bot):
                 description="먼저 `/setup` 명령어로 TTS를 활성화해주세요.",
                 color=discord.Color.orange()
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
             return
         
         if not await save_config(interaction, lambda: config.set_speed(guild_id, speed.value)):
@@ -220,7 +222,7 @@ def register_commands(bot):
             description=f"말하기 속도가 **{display_name}**으로 변경되었습니다.",
             color=discord.Color.blue()
         )
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
     
     # /pitch - TTS 피치 조절
     @bot.tree.command(name="pitch", description="TTS 음높이를 변경합니다.")
@@ -240,7 +242,7 @@ def register_commands(bot):
                 description="먼저 `/setup` 명령어로 TTS를 활성화해주세요.",
                 color=discord.Color.orange()
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
             return
         
         if not await save_config(interaction, lambda: config.set_pitch(guild_id, pitch.value)):
@@ -253,7 +255,7 @@ def register_commands(bot):
             description=f"음높이가 **{display_name}**으로 변경되었습니다.",
             color=discord.Color.blue()
         )
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
     
     # /status - 현재 설정 확인
     @bot.tree.command(name="status", description="현재 TTS 설정을 확인합니다.")
@@ -351,7 +353,7 @@ def register_commands(bot):
                 description="먼저 `/setup` 명령어로 TTS를 활성화해주세요.",
                 color=discord.Color.orange()
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
             return
         
         current = config.get_read_username(guild_id)
@@ -364,7 +366,7 @@ def register_commands(bot):
             description=f"작성자 이름 읽기가 **{new_status}**으로 변경되었습니다.",
             color=discord.Color.blue()
         )
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
     
     # /clear - TTS 대기열 비우기
     @bot.tree.command(name="clear", description="TTS 대기열을 비웁니다.")
