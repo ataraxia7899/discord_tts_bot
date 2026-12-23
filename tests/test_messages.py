@@ -1,5 +1,6 @@
 """메시지, 음성 상태 이벤트는 로컬 대역으로 재현합니다."""
 import asyncio
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
@@ -33,7 +34,7 @@ class TextTests(unittest.TestCase):
             'AFK gg GGEZ LOL FPS': '에이에프케이 지지 지지이지 롤 에프피에스',
             'Discord Steam YouTube GPT': '디스코드 스팀 유튜브 지피티',
             'logger': 'logger', '<a:dance_34:12345>': 'dance',
-            '<t:0:t>': '오전 아홉 시', '<t:0:d>': '천구백칠십 년 1월 1일',
+            '<t:0:t>': '오전 아홉 시', '<t:0:d>': '천구백칠십 년 일 월 일 일',
             '<t:9999999999999>': '시간', 'https://x.me/a.png?v=1': '이미지',
         }
         for raw, expected in cases.items():
@@ -59,7 +60,8 @@ class TextTests(unittest.TestCase):
         msg = message('<@!2> <#3> <@&4> <@5>')
         msg.mentions = [NS(id=2, display_name='영희')]
         msg.role_mentions = [NS(id=4, name='관리자')]
-        msg.channel_mentions = [NS(id=3, name='일반')]
+        msg.channel_mentions = [NS(id=3, name='일반', guild=NS(default_role=None), overwrites={},
+                                  permissions_for=lambda _: NS(view_channel=True))]
         msg.reference = NS(resolved=NS(author=NS(id=6, display_name='민수')))
         self.assertEqual(message_text(msg, False), '영희 일반 관리자 사용자')
         self.assertEqual(message_text(msg, True), '민수 님에게 답장, 영희 일반 관리자 사용자')
@@ -68,8 +70,9 @@ class TextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cfg = object.__new__(Config)
             cfg.SETTINGS_FILE = str(Path(directory) / 'settings.json')
-            cfg.guild_settings = {1: {'channel_id': 123, 'voice': 'test', 'speed': '+25%',
+            cfg.guild_settings = {1: {'channel_id': 123, 'voice': 'ko-KR-InJoonNeural', 'speed': '+25%',
                                       'pitch': '-25Hz', 'read_username': True}}
+            Path(cfg.SETTINGS_FILE).write_text(json.dumps(cfg.guild_settings))
             before = cfg.get_all_settings(1)
             cfg.remove_guild_settings(1)
             cfg.guild_settings = {}
@@ -85,13 +88,15 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.bot = NS(user=NS(id=99))
         self.bot.event = lambda fn: setattr(self.bot, fn.__name__, fn)
         self.config = NS(get_guild_settings=lambda _: {'channel_id': 5}, get_read_username=lambda _: True)
-        self.channel = NS(id=5, send=AsyncMock())
-        self.guild = NS(id=11)
-        self.room = NS(id=55, guild=self.guild, members=[NS(bot=False)])
+        self.channel = NS(id=5, send=AsyncMock(), permissions_for=lambda _: NS(view_channel=True))
+        self.guild = NS(id=11, me=NS(id=99, voice=None))
+        self.room = NS(id=55, guild=self.guild, members=[NS(id=1, bot=False)], voice_states={1: None},
+                       user_limit=0, permissions_for=lambda _: NS(view_channel=True, connect=True, speak=True))
         self.voice = NS(channel=self.room, is_connected=Mock(return_value=True),
                         is_playing=lambda: False, is_paused=lambda: False, disconnect=AsyncMock())
         self.guild.voice_client = self.voice
         self.enterContext(patch.object(handler, 'Config', return_value=self.config))
+        self.enterContext(patch('src.handlers.voice_handler.Config', return_value=self.config))
         handler.register_message_handler(self.bot)
         register_voice_handler(self.bot)
         self.state = handler.get_playback_state(11)
@@ -290,3 +295,45 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             slot.release()
             await asyncio.wait_for(self.state.worker, 1)
         self.assertFalse(self.played)
+
+    async def test_private_chat_not_sent_to_edge(self):
+        self.channel.permissions_for = lambda _: NS(view_channel=False)
+        await self.bot.on_message(self.msg('비공개'))
+        self.assertFalse(self.streamed)
+        self.channel.send.assert_awaited_once()
+
+    async def test_new_listener_without_access_stops_playback(self):
+        self.channel.permissions_for = lambda user: NS(view_channel=user.id == 1)
+        await self.bot.on_message(self.msg('기존'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        stranger = NS(id=2, bot=False, guild=self.guild)
+        self.room.members.append(stranger)
+        self.room.voice_states[2] = None
+        await self.bot.on_voice_state_update(stranger, NS(channel=None), NS(channel=self.room))
+        self.assertIsNone(self.state.worker)
+
+    async def test_permissions_rechecked_after_generation(self):
+        async def change_permissions(text, receive):
+            receive(b'audio')
+            self.channel.permissions_for = lambda _: NS(view_channel=False)
+        self.engine.stream = change_permissions
+        await self.bot.on_message(self.msg('테스트'))
+        await asyncio.wait_for(self.state.worker, 1)
+        self.assertFalse(self.played)
+
+    async def test_connection_errors_are_reported_without_generation(self):
+        self.room.user_limit = 1
+        self.room.permissions_for = lambda _: NS(view_channel=True, connect=True,
+                                                  speak=True, move_members=False)
+        await self.bot.on_message(self.msg('가득 참'))
+        self.guild.me.voice = NS(mute=True)
+        await self.bot.on_message(self.msg('음소거'))
+        self.room.permissions_for = lambda _: NS(view_channel=True, connect=False)
+        await self.bot.on_message(self.msg('연결 제한'))
+        self.assertEqual(self.channel.send.await_count, 3)
+        self.assertFalse(self.streamed)
+
+    async def test_deleted_source_disables_only_associated_binding(self):
+        self.config.disable_if_channel = Mock()
+        await self.bot.on_guild_channel_delete(NS(id=5, guild=self.guild))
+        self.config.disable_if_channel.assert_called_once_with(11, 5)

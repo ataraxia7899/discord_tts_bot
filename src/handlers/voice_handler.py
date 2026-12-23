@@ -1,4 +1,9 @@
 """퇴장, 채널 이동, 연결 손실 시 이전 채널의 음성이 새 채널로 넘어가지 않게 합니다."""
+import asyncio
+import logging
+
+from src.config import Config, SettingsSaveError
+from src.utils.access import audience_allowed
 from src.handlers.message_handler import (
     _clear_playback_locked, get_playback_state, invalidate_engine_cache, playback_states,
 )
@@ -7,9 +12,16 @@ from src.handlers.message_handler import (
 def register_voice_handler(bot):
     @bot.event
     async def on_voice_state_update(member, before, after):
+        guild = member.guild
+        state = playback_states.get(guild.id)
+        if state and state.text_channel and after.channel and state.channel_id == after.channel.id:
+            if (not audience_allowed(state.text_channel, after.channel)
+                    or (member.id == bot.user.id and after.mute)):
+                async with state.lock:
+                    await _clear_playback_locked(state, guild.voice_client)
+                return
         if before.channel == after.channel or not before.channel:
             return
-        guild = member.guild
         client = guild.voice_client
         moved_bot = member.id == bot.user.id
         if not moved_bot and (member.bot or not client or before.channel != client.channel):
@@ -35,8 +47,25 @@ def register_voice_handler(bot):
                 await client.disconnect()
 
     @bot.event
+    async def on_thread_delete(thread):
+        await on_guild_channel_delete(thread)
+
+    @bot.event
     async def on_guild_channel_delete(channel):
         guild = channel.guild
+        config = Config()
+        settings = config.get_guild_settings(guild.id)
+        if settings and settings['channel_id'] == channel.id:
+            state = get_playback_state(guild.id)
+            async with state.lock:
+                await _clear_playback_locked(state, guild.voice_client)
+                state.text_channel = None
+                invalidate_engine_cache(guild.id)
+                try:
+                    await asyncio.to_thread(config.disable_if_channel, guild.id, channel.id)
+                except SettingsSaveError:
+                    logging.getLogger(__name__).warning("삭제된 TTS 채널 설정 저장 실패")
+            return
         state = playback_states.get(guild.id)
         client = guild.voice_client
         if not (state and state.channel_id == channel.id) and not (client and client.channel == channel):

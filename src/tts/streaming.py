@@ -110,7 +110,7 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         self._cleanup_lock = Lock()
         self._chunks = speech.chunks
         super().__init__(
-            speech.chunks, pipe=True, executable=executable,
+            speech.chunks, pipe=True, executable=executable, bitrate=64,
             before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
             options="-threads 1 -page_duration 20000 -flush_packets 1",
         )

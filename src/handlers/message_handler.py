@@ -15,7 +15,8 @@ from src.tts.audio_cache import audio_cache
 from src.tts.metrics import metrics
 from src.tts.streaming import CachedOpusAudio, Speech, StreamingOpusAudio
 from src.utils.message_text import message_text
-from src.utils.text_preprocessor import preprocess_text
+from src.utils.text_preprocessor import display_name
+from src.utils.access import connection_issue
 
 logger = logging.getLogger(__name__)
 MAX_QUEUE_SIZE = 20
@@ -45,6 +46,8 @@ class PlaybackState:
     playing: Speech | None = None
     joining: discord.VoiceChannel | None = None
     channel_id: int | None = None
+    text_channel: discord.abc.Messageable | None = None
+    last_warning: float = -60
     last_speaker: int | None = None
     last_time: float = 0
     idle_timer: asyncio.TimerHandle | None = None
@@ -133,8 +136,9 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> None:
                 and source.recording):
             audio_cache.put(speech.key, source.recording, opus=True)
         metrics.observe(speech, source.first_packet)
-    except Exception:
-        logger.exception("TTS 스트리밍 재생 오류")
+    except Exception as error:
+        logger.error("TTS 재생 실패: %s", type(error).__name__)
+        metrics.observe(speech, None)
     finally:
         if source is not None:
             if voice_client.source is source:
@@ -180,6 +184,16 @@ async def _wait_connected(client, state: PlaybackState) -> bool:
     return _in_channel(client, state)
 
 
+async def _warn(state: PlaybackState, message: str) -> None:
+    if not state.text_channel or time.monotonic() - state.last_warning < 30:
+        return
+    state.last_warning = time.monotonic()
+    try:
+        await state.text_channel.send(message, delete_after=8)
+    except discord.HTTPException as error:
+        logger.warning("음성 오류 안내 실패: %s", error.status)
+
+
 async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                         config: Config, state: PlaybackState) -> None:
     try:
@@ -199,6 +213,7 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
             if not current.size:
                 metrics.observe(current, None)
                 state.generation = state.pending = None
+                await _warn(state, "음성을 생성하지 못했어요. 잠시 후 다시 시도해주세요.")
                 continue
             if not await _wait_connected(voice_client, state):
                 break
@@ -211,6 +226,11 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                     continue
                 if not _in_channel(voice_client, state):
                     break
+                if state.text_channel:
+                    issue = connection_issue(state.text_channel, voice_client.channel)
+                    if issue:
+                        await _warn(state, issue)
+                        break
                 item = state.pending
                 state.last_speaker = item.author_id if item.name else None
                 state.last_time = item.created
@@ -226,8 +246,9 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                 finally:
                     state.playing = None
                     await current.close()
-    except Exception:
-        logger.exception("TTS 연결 또는 재생 작업 오류: guild_id=%s", guild_id)
+    except Exception as error:
+        logger.error("TTS 연결 또는 재생 실패: guild_id=%s, error=%s", guild_id, type(error).__name__)
+        await _warn(state, "음성 채널에 연결하거나 재생하지 못했어요. 채널 권한과 연결을 확인해주세요.")
     finally:
         if state.generation is not None:
             await state.generation.close()
@@ -281,7 +302,7 @@ def register_message_handler(bot) -> None:
     notices = {}
 
     async def notify(message, reason, description):
-        key = (message.guild.id, message.channel.id, message.author.id, reason)
+        key = (message.guild.id, message.channel.id, reason, description)
         now = time.monotonic()
         if now - notices.get(key, -60) < 15:
             return
@@ -306,11 +327,15 @@ def register_message_handler(bot) -> None:
         if not channel:
             await notify(message, "🎤 음성 채널 필요", "먼저 음성 채널에 접속해주세요.")
             return
+        issue = connection_issue(message.channel, channel)
+        if issue:
+            await notify(message, "음성 재생 대기", issue)
+            return
         read_names = config.get_read_username(guild_id)
         text = message_text(message, read_names)
         if not text:
             return
-        name = (preprocess_text(message.author.display_name) or '사용자') if read_names else ''
+        name = display_name(message.author.display_name) if read_names else ''
         item = Utterance(text, message.id, message.author.id, name)
         state = get_playback_state(guild_id)
         async with state.lock:
@@ -334,6 +359,7 @@ def register_message_handler(bot) -> None:
                         await _clear_playback_locked(state, None)
                     state.joining = channel
                 state.channel_id = channel.id
+                state.text_channel = message.channel
                 if enqueue_tts(guild_id, item, client, config, state):
                     return
                 notice = ("TTS 대기열 가득 참", f"최대 {MAX_QUEUE_SIZE}개입니다. 잠시 후 다시 보내주세요.")
@@ -352,6 +378,28 @@ def register_message_handler(bot) -> None:
             else:
                 text = None
             state.revise(lambda item: item.message_id in message_ids, text)
+
+    async def check_audience(guild):
+        state = playback_states.get(guild.id)
+        if not state or not state.text_channel:
+            return
+        async with state.lock:
+            client = guild.voice_client
+            if client and connection_issue(state.text_channel, client.channel):
+                await _clear_playback_locked(state, client)
+
+    @bot.event
+    async def on_guild_channel_update(before, after):
+        await check_audience(after.guild)
+
+    @bot.event
+    async def on_guild_role_update(before, after):
+        await check_audience(after.guild)
+
+    @bot.event
+    async def on_member_update(before, after):
+        if before.roles != after.roles:
+            await check_audience(after.guild)
 
     @bot.event
     async def on_raw_message_edit(payload):

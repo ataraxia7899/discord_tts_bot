@@ -1,0 +1,10 @@
+**
+!requirements.txt
+!bot.py
+!src/
+!src/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/guild_settings.json*
+**/secrets/
