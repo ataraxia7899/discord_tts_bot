@@ -8,11 +8,13 @@ import subprocess
 import sys
 from time import perf_counter, process_time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import discord
 from discord.player import OPUS_SILENCE
 
 from bot import TTSBot
+from src.handlers import message_handler as handler
 from src.handlers.message_handler import FFMPEG_EXECUTABLE, play_audio
 from src.tts.streaming import Speech
 
@@ -115,6 +117,43 @@ async def measure(seconds, mp3, expected=None, *, delay=None, initial=3072, engi
     return result
 
 
+async def short_burst():
+    """실제 FIFO와 재생 스레드로 긴 끝 무음이 있는 짧은 음성 6건을 처리합니다."""
+    mp3 = subprocess.check_output([
+        FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 'lavfi',
+        '-i', 'sine=frequency=480:sample_rate=24000:duration=0.32,adelay=250,apad=pad_dur=1.15',
+        '-ac', '1', '-b:a', '48k', '-f', 'mp3', 'pipe:1',
+    ], timeout=30)
+    generated = []
+    starts = []
+    voice = LocalVoice()
+    state = handler.PlaybackState()
+
+    async def stream(text, receive):
+        generated.append(text)
+        await asyncio.sleep(0.2)
+        receive(mp3[:3072])
+        await asyncio.sleep(0.04)
+        receive(mp3[3072:])
+
+    def play(source, *, after):
+        starts.append(len(voice.times))
+        LocalVoice.play(voice, source, after=after)
+
+    voice.play = play
+    engine = SimpleNamespace(stream=stream, rate='0', pitch='0', voice='burst')
+    items = list('가나다라마바')
+    with patch.object(handler, 'get_tts_engine', return_value=engine):
+        for text in items:
+            assert handler.enqueue_tts(2, text, voice, None, state)
+        await asyncio.wait_for(state.worker, 20)
+    starts.append(len(voice.times))
+    counts = [b - a for a, b in zip(starts, starts[1:])]
+    print('short burst packets', counts, flush=True)
+    assert generated == items and len(counts) == len(items)
+    assert counts[0] >= 75 and all(27 <= n <= 33 for n in counts[1:])
+
+
 async def main():
     bot = TTSBot()
     try:
@@ -136,6 +175,7 @@ async def main():
                     data, buffered_gap = await measure(3, clip, delay=pause, engine=engine)
                     assert data == reference and buffered_gap < gap / 2
             return
+        await short_burst()
         for seconds in (5, 15, 30, 60):
             clip = make_clip(seconds)
             result = await measure(seconds, clip)

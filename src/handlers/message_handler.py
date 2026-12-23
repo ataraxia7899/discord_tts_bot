@@ -12,7 +12,7 @@ import imageio_ffmpeg
 from src.config import Config
 from src.tts import EdgeTTSEngine
 from src.tts.audio_cache import audio_cache
-from src.tts.metrics import metrics
+from src.tts.metrics import PlaybackTrace, metrics
 from src.tts.streaming import CachedOpusAudio, PacketClock, Speech, StreamingOpusAudio
 from src.utils.message_text import message_text
 from src.utils.text_preprocessor import display_name
@@ -24,6 +24,7 @@ FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
 PLAYBACK_IDLE_TIMEOUT = 60.0
 FFMPEG_SLOT = asyncio.Semaphore(1)
 NAME_INTERVAL = 10.0
+SHORT_FINISH_BUDGET = 0.15
 IDLE_TIMEOUT = 300
 
 
@@ -35,6 +36,7 @@ class Utterance:
     name: str = ''
     created: float = field(default_factory=time.perf_counter)
     named_text: str | None = None
+    mode: str = "일반"
 
 
 def message_variants(message):
@@ -146,6 +148,9 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
     loop = asyncio.get_running_loop()
     finished = loop.create_future()
     source = None
+    trace = speech.trace if isinstance(speech.trace, PlaybackTrace) else PlaybackTrace()
+    trace.monitor()
+    success = None
 
     def resolve(error):
         if not finished.done():
@@ -164,6 +169,7 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
 
     try:
         if not voice_client.is_connected():
+            success = False
             return False
         if speech.opus is not None:
             source = CachedOpusAudio(speech.opus)
@@ -173,28 +179,34 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
         source.clock = PacketClock()
         voice_client.play(source, after=after_callback)
         await _wait_for_playback(finished, source)
+        if speech.opus is None:
+            speech.onset = source.onset
         if (speech.opus is None and speech.complete and source.finished
                 and source.recording):
             audio_cache.put(speech.key, source.recording, opus=True, guild_id=speech.guild_id,
-                            message_id=speech.message_id)
+                            message_id=speech.message_id, onset=speech.onset)
         success = speech.complete and source.first_packet is not None and (
             speech.opus is not None or source.finished)
-        metrics.observe(speech, source.first_packet if success else None, source.clock)
         return success
     except Exception as error:
         logger.error("TTS 재생 실패: %s", type(error).__name__)
         if speech.cache_hit:
             audio_cache.discard(speech.key)
-        metrics.observe(speech, None)
+        success = False
         return False
     finally:
         # 중단 직후 플레이어 스레드에서 도착하는 콜백을 무시합니다.
         finished.cancel()
-        if source is not None:
-            if voice_client.source is source:
-                voice_client.stop()
-            if speech.opus is None:
-                await asyncio.to_thread(source.cleanup)
+        try:
+            if source is not None:
+                if voice_client.source is source:
+                    voice_client.stop()
+                if speech.opus is None:
+                    await asyncio.to_thread(source.cleanup)
+        finally:
+            trace.stop()
+        if success is not None:
+            metrics.observe(speech, source.first_packet if success else None, source.clock if source else None)
 
 
 def start_next_generation(guild_id: int, state: PlaybackState, config: Config) -> None:
@@ -216,6 +228,7 @@ def start_next_generation(guild_id: int, state: PlaybackState, config: Config) -
             text = f"{item.name} 님, {text}"
     state.generation = Speech(guild_id, get_tts_engine(guild_id, config), text,
                               message_id=item.message_id, received=item.created)
+    state.generation.trace.mode = item.mode
 
 
 async def _connect(state: PlaybackState):
@@ -282,7 +295,10 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
     try:
         if state.joining:
             start_next_generation(guild_id, state, config)
+            joining_at = time.perf_counter()
             voice_client = await _connect(state)
+            if state.generation:
+                state.generation.trace.join = time.perf_counter() - joining_at
             if not _in_channel(voice_client, state):
                 return
             if not any(not m.bot for m in voice_client.channel.members):
@@ -297,9 +313,22 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
             current = state.generation
             if current is None:
                 continue
+            if current.trace.mode == '연속' and current.ready_at is not None:
+                current.trace.previous = max(0, time.perf_counter() - current.ready_at)
             await current.ready.wait()
             if state.generation is not current:
                 continue
+            # 짧은 연속 발화가 밀렸을 때만 수신 완료에 작은 여유를 줍니다.
+            # 첫 문장과 마지막 문장은 즉시 시작하고, 느린 수신은 스트리밍으로 유지합니다.
+            if (current.trace.mode == '연속' and state.queue and not current.task.done()
+                    and len(state.pending.text) <= 8 and current.first_audio):
+                remaining = SHORT_FINISH_BUDGET - (time.perf_counter() - current.first_audio)
+                if remaining > 0:
+                    started = time.perf_counter()
+                    await asyncio.wait({current.task}, timeout=remaining)
+                    if state.generation is not current:
+                        continue
+                    current.trace.finish_wait = time.perf_counter() - started
             if not current.size:
                 metrics.observe(current, None)
                 state.generation = state.pending = None
@@ -311,7 +340,10 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
             if state.generation is not current:
                 continue
             current.refresh_opus()
+            slot_at = time.perf_counter()
             async with _encoder_slot(state) if current.opus is None else nullcontext():
+                if current.opus is None:
+                    current.trace.slot = time.perf_counter() - slot_at
                 # 수정·삭제와 강제 이동은 인코더를 기다리는 동안에도 일어날 수 있습니다.
                 if state.generation is not current:
                     continue
@@ -332,7 +364,10 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                         if state.playing is speech and _in_channel(voice_client, state):
                             start_next_generation(guild_id, state, config)
 
-                    current.task.add_done_callback(prefetch)
+                    if current.task.done():
+                        prefetch(current.task)
+                    else:
+                        current.task.add_done_callback(prefetch)
                     success = await play_audio(voice_client, current)
                 finally:
                     state.playing = None
@@ -388,7 +423,10 @@ def enqueue_tts(guild_id: int, text: Utterance | str, voice_client, config: Conf
     """호출자는 state.lock을 보유합니다. 새 항목으로 기존 메시지를 덮어쓰지 않습니다."""
     if len(state.queue) >= MAX_QUEUE_SIZE:
         return False
-    state.queue.append(Utterance(text) if isinstance(text, str) else text)
+    item = Utterance(text) if isinstance(text, str) else text
+    busy = state.worker is not None and not state.worker.done()
+    item.mode = '연속' if busy else '입장' if state.joining else '일반'
+    state.queue.append(item)
     if state.worker is None or state.worker.done():
         state.worker = asyncio.create_task(play_tts_loop(guild_id, voice_client, config, state))
     elif state.playing is not None and state.playing.task.done():

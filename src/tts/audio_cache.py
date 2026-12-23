@@ -28,6 +28,7 @@ class Clip:
     opus: bool
     guild_id: int | None
     message_id: int | None
+    onset: float | None
 
 
 class AudioCache:
@@ -63,6 +64,10 @@ class AudioCache:
             offset += length + 2
         return offset == len(data)
 
+    def onset(self, key: bytes | None) -> float | None:
+        clip = self._clips.get(key)
+        return clip.onset if clip and clip.opus else None
+
     def has_opus(self, key: bytes | None) -> bool:
         clip = self._clips.get(key)
         return bool(clip and clip.opus)
@@ -84,7 +89,8 @@ class AudioCache:
         return None
 
     def put(self, key: bytes | None, data: bytes | bytearray, *, opus=False,
-            guild_id: int | None = None, message_id: int | None = None) -> None:
+            guild_id: int | None = None, message_id: int | None = None,
+            onset: float | None = None) -> None:
         if key is None or not data or len(data) > MAX_CLIP_BYTES:
             return
         if key in self._clips and (not opus or self.has_opus(key)):
@@ -109,7 +115,7 @@ class AudioCache:
             if previous and previous.length > len(data):
                 self._file.write(bytes(previous.length - len(data)))
             self._file.flush()
-            self._clips[key] = Clip(offset, len(data), crc32(data), opus, guild_id, message_id)
+            self._clips[key] = Clip(offset, len(data), crc32(data), opus, guild_id, message_id, onset)
         except OSError:
             logger.warning("음성 캐시 저장 실패")
             self.close()

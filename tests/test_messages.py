@@ -155,6 +155,29 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.room.connect.assert_awaited_once()
         self.assertEqual(self.played, ['철수 님, 하나', '둘'])
 
+    async def test_wait_only_for_backlogged_short_clip_and_classify_idle_message(self):
+        seen = []
+
+        async def stream(text, receive):
+            receive(b'first')
+            await asyncio.sleep(0.02)
+            receive(b'last')
+
+        async def play(voice, speech):
+            seen.append((speech.trace.mode, speech.complete, speech.trace.finish_wait))
+
+        self.engine.stream = stream
+        with patch.object(handler, 'play_audio', play):
+            for mid, text in enumerate(['첫째', '둘째', '셋째', '넷째']):
+                await self.bot.on_message(self.msg(text, mid))
+            await asyncio.wait_for(self.state.worker, 1)
+            await self.bot.on_message(self.msg('테스트', 5))
+            await asyncio.wait_for(self.state.worker, 1)
+        self.assertEqual([row[0] for row in seen], ['일반', '연속', '연속', '연속', '일반'])
+        self.assertEqual([row[1] for row in seen], [False, True, True, False, False])
+        self.assertTrue(all(seen[i][2] > 0 for i in (1, 2)))
+        self.assertTrue(all(seen[i][2] == 0 for i in (0, 3, 4)))
+
     async def test_edit_prefetch_delete_and_preserve_order(self):
         await self.bot.on_message(self.msg('시작'))
         await asyncio.wait_for(self.started.wait(), 1)

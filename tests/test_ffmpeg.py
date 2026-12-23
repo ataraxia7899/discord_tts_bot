@@ -11,7 +11,7 @@ import discord
 
 from src.handlers import message_handler as handler
 from src.tts.audio_cache import audio_cache
-from src.tts.streaming import LEADING_SILENCE_FILTER, Speech
+from src.tts.streaming import LEADING_SILENCE_FILTER, TRAILING_SILENCE_FILTER, Speech
 
 
 class LeadingSilenceTests(unittest.TestCase):
@@ -33,6 +33,19 @@ class LeadingSilenceTests(unittest.TestCase):
                 # 첫 소리 이후에는 중간의 250ms 쉼과 끝의 100ms까지 유지합니다.
                 self.assertEqual(samples[-10800:], raw[-10800:])
                 self.assertAlmostEqual(len(samples) - first, 13200, delta=3)
+
+
+    def test_end_trim_preserves_internal_pause_and_quiet_ending(self):
+        phrase = [3200] * 2400 + [0] * 12000 + [4200] * 2400 + [20] * 2400
+        raw = array('h', phrase + [0] * 18000)
+        output = subprocess.check_output([
+            handler.FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 's16le', '-ar', '24000',
+            '-ac', '1', '-i', 'pipe:0', '-af', TRAILING_SILENCE_FILTER, '-f', 's16le', 'pipe:1',
+        ], input=raw.tobytes(), timeout=10)
+        samples = array('h', output)
+        self.assertEqual(samples[:14400], raw[:14400])
+        self.assertAlmostEqual(samples.count(20), 2400, delta=3)
+        self.assertAlmostEqual(len(samples), 16800 + 180 * 24, delta=3)
 
 
 class LocalPlayer:
@@ -151,6 +164,7 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(prepared.opus)
             await asyncio.wait_for(handler.play_audio(self.client, first), 3)
             self.assertIn(len(self.client.packets), range(53, 57))
+            self.assertAlmostEqual(first.onset, 0.06, delta=0.015)
             prepared.refresh_opus()
             self.assertTrue(prepared.opus)
             with patch.object(handler, 'StreamingOpusAudio') as ffmpeg, \
@@ -161,5 +175,6 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
                     other = LocalClient()
                     await asyncio.wait_for(handler.play_audio(other, speech), 3)
                     self.assertEqual(other.packets, self.client.packets)
+                    self.assertEqual(speech.onset, first.onset)
                 stream.assert_not_called()
                 ffmpeg.assert_not_called()
