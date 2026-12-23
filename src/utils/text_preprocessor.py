@@ -20,14 +20,12 @@ URL_PATTERN = re.compile(
     r'(?:https?://|(?<![\w@])(?:www\.|(?:[\w-]+\.)+(?:com|net|org|kr|io|gg|me|tv|co|dev|be)(?=/|\s|$)))[^\s<>]*',
     re.IGNORECASE,
 )
-# 민감한 값이 일부라도 남지 않도록 해당 메시지 전체를 합성 대상에서 제외합니다.
+# 토큰과 웹훅만 제외합니다. 비밀번호·인증번호 등 일반 대화는 그대로 읽습니다.
 SECRET = re.compile(
-    r'(?:인증\s*(?:번호|코드)|비밀\s*번호|비번|일회용\s*암호|(?:password|otp|passcode|api[_ -]?key)\b)'
-    r'(?:는|은|가|이)?[\s:*＝=\x60_-]+[^\s?!]'
-    r'|(?:discord(?:app)?\.com/api/(?:v\d+/)?webhooks/|mfa\.[\w-]{20,})'
+    r'(?:discord(?:app)?\.com/api/(?:v\d+/)?webhooks/|mfa\.[\w-]{20,})'
     r'|(?:[a-z0-9_-]{20,30}\.[a-z0-9_-]{6}\.[a-z0-9_-]{20,})'
     r'|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{20,}'
-    r'|(?:인증\s*(?:번호|코드)|비밀\s*번호|비번|otp)(?:는|은|가|이)?\d+',
+    r'|\bapi[_ -]?key\s*[:=]\s*\S+',
     re.I,
 )
 EMOJI_WORDS = {'😂': '웃음', '🤣': '웃음', '😭': '엉엉', '👍': '좋아요', '❤': '하트',
