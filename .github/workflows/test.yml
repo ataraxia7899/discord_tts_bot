@@ -25,3 +25,6 @@ jobs:
       - name: Run 1000 offline playbacks under CPU and memory limits
         run: |
           docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/stress_playback.py
+      - name: Check real-time playback at 20 ms per packet
+        run: |
+          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/paced_playback.py
