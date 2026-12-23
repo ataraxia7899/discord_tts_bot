@@ -22,9 +22,15 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - name: Verify non-root Docker runtime and FFmpeg
         run: docker build -t discord-tts-bot:test .
-      - name: Run 1000 offline playbacks under CPU and memory limits
+      - name: Check 10000 offline playbacks and real-time packet pacing
         run: |
-          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/stress_playback.py
-      - name: Check real-time playback at 20 ms per packet
-        run: |
-          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/paced_playback.py
+          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/stress_playback.py &
+          stress=$!
+          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/paced_playback.py &
+          paced=$!
+          for limits in "0.25 128m" "0.15 96m" "0.10 96m"; do
+            read -r cpu memory <<< "$limits"
+            docker run --rm --network none --cpus "$cpu" --memory "$memory" --memory-swap "$memory" -i discord-tts-bot:test python - --jitter < tests/paced_playback.py
+          done
+          wait "$stress"
+          wait "$paced"

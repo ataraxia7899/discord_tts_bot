@@ -43,8 +43,10 @@ async def main():
     engine = SimpleNamespace(stream=stream, rate='0', voice='test', pitch='0')
     peak = ff_peak = hits = 0
     try:
-        for index in range(1000):
-            speech = Speech(10, engine, f'테스트 {index // 4}')
+        for index in range(10000):
+            # 처음 1,000건은 기존 비율 유지, 이후 최근 64개를 순환해 장기 재사용을 확인합니다.
+            key = index // 4 if index < 1000 else 250 - MAX_ENTRIES + index % MAX_ENTRIES
+            speech = Speech(10, engine, f'테스트 {key}')
             await speech.task
             hits += int(speech.opus is not None)
             source = (CachedOpusAudio(speech.opus) if speech.opus
@@ -58,7 +60,7 @@ async def main():
                         ff_peak = max(ff_peak, child)
                         peak = max(peak, rss() + child)
                 assert len(packets) >= 30
-                if index % 4 == 0:
+                if index < 1000 and index % 4 == 0:
                     assert source.finished and source.recording
                     expected = packets
                     audio_cache.put(speech.key, source.recording, opus=True, guild_id=10)
@@ -67,13 +69,18 @@ async def main():
             finally:
                 source.cleanup()
                 await speech.close()
-            if index in (3, 99, 499, 999):
+            if index in (3, 99, 499, 999, 4999, 9999):
                 files = len(os.listdir('/proc/self/fd'))
                 if index == 3:
                     initial = files
                 print('played', index + 1, 'Python RSS MiB', round(rss(), 1), 'fds', files)
                 assert files <= initial + 2
-        assert hits == 750 and len(audio_cache._clips) <= MAX_ENTRIES
+                if index == 999:
+                    assert hits == 750
+                    warm_rss = rss()
+                if index > 999:
+                    assert rss() <= warm_rss + 8, '반복 재생 중 RSS 증가'
+        assert hits == 9750 and len(audio_cache._clips) <= MAX_ENTRIES
         print('cache hits', hits, 'sampled peak RSS MiB', round(peak, 1), 'FFmpeg', round(ff_peak, 1))
         for name in ('memory.peak', 'cpu.stat'):
             path = Path('/sys/fs/cgroup') / name
