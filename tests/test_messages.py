@@ -413,7 +413,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.state.worker, 1)
 
     async def test_sensitive_and_shutdown_messages_do_not_reach_edge(self):
-        await self.bot.on_message(self.msg('인증번호 123456'))
+        await self.bot.on_message(self.msg('https://discord.com/api/webhooks/0/example'))
         self.bot.shutting_down = True
         await self.bot.on_message(self.msg('종료 중'))
         self.assertIsNone(self.state.worker)

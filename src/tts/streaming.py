@@ -4,7 +4,7 @@ import logging
 import subprocess
 from time import perf_counter
 from queue import SimpleQueue
-from threading import Lock
+from threading import Event, Lock
 
 import discord
 
@@ -13,6 +13,12 @@ from .edge_tts_engine import EdgeTTSEngine
 
 logger = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 512 * 1024
+
+
+# edge-tts 7.3.1의 출력은 24kHz 모노 48kbps 고정 비트레이트 MP3입니다.
+MP3_BYTES_PER_SECOND = 48000 // 8
+INITIAL_BYTES = 4096  # 약 0.68초
+BATCH_BYTES = MP3_BYTES_PER_SECOND // 4
 
 
 class Speech:
@@ -96,7 +102,7 @@ class CachedOpusAudio(discord.AudioSource):
     def __init__(self, data: bytes):
         self.data = data
         self.offset = 0
-        self.first_packet = None
+        self.first_packet = self.last_packet = None
 
     def is_opus(self) -> bool:
         return True
@@ -104,8 +110,9 @@ class CachedOpusAudio(discord.AudioSource):
     def read(self) -> bytes:
         if self.offset == len(self.data):
             return b''
+        self.last_packet = perf_counter()
         if self.first_packet is None:
-            self.first_packet = perf_counter()
+            self.first_packet = self.last_packet
         start = self.offset + 2
         size = int.from_bytes(self.data[self.offset:start])
         self.offset = start + size
@@ -116,15 +123,16 @@ class CachedOpusAudio(discord.AudioSource):
 
 class StreamingOpusAudio(discord.FFmpegOpusAudio):
     def __init__(self, speech: Speech, executable: str):
-        self.first_packet = None
+        self.first_packet = self.last_packet = None
         self.recording = bytearray() if speech.key else None
         self.finished = False
         self._cleanup_lock = Lock()
+        self._closed = Event()
         self._chunks = speech.chunks
         super().__init__(
             speech.chunks, pipe=True, executable=executable, bitrate=64,
             before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
-            options="-threads 1 -compression_level 5 -page_duration 20000 -flush_packets 1",
+            options="-threads 1 -compression_level 3 -page_duration 20000 -flush_packets 1",
         )
 
     def _pipe_writer(self, chunks: SimpleQueue[bytes]) -> None:
@@ -134,9 +142,28 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
             return
         try:
             with stdin:
+                # 첫 조각은 즉시 전달하고, 앞서 받은 데이터만 250ms 분량씩 나눕니다.
+                # 다음 전송 시각은 절대 시각으로 계산해 반복 대기의 오차를 누적하지 않습니다.
+                started = perf_counter()
+                remaining = INITIAL_BYTES
+                sent = 0
                 while data := chunks.get():
-                    stdin.write(data)
-                    stdin.flush()
+                    view = memoryview(data)
+                    while view:
+                        if self._closed.is_set():
+                            return
+                        if not remaining:
+                            due = started + (sent - INITIAL_BYTES + BATCH_BYTES) / MP3_BYTES_PER_SECOND
+                            delay = due - perf_counter()
+                            if delay > 0 and self._closed.wait(delay):
+                                return
+                            remaining = BATCH_BYTES
+                        size = min(remaining, len(view))
+                        stdin.write(view[:size])
+                        stdin.flush()
+                        sent += size
+                        remaining -= size
+                        view = view[size:]
         except (OSError, ValueError):
             # 재생 중단 시 FFmpeg가 먼저 종료될 수 있습니다.
             if not self._stopped:
@@ -157,6 +184,7 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         with self._cleanup_lock:
             if not getattr(self, "_process", None):
                 return
+            self._closed.set()
             self._chunks.put(b'')
             process = self._process
             super().cleanup()
@@ -170,8 +198,9 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         if not packet:
             self.finished = not self._stopped and self._current_error is None
         else:
+            self.last_packet = perf_counter()
             if self.first_packet is None:
-                self.first_packet = perf_counter()
+                self.first_packet = self.last_packet
             if self.recording is not None:
                 if len(self.recording) + 2 + len(packet) > MAX_CLIP_BYTES:
                     self.recording = None

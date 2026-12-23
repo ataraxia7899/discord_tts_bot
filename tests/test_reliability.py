@@ -401,15 +401,36 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(played, ['old', 'new'])
         self.assertIsNone(self.state.playing)
 
+    async def test_active_playback_can_outlast_multiple_idle_intervals(self):
+        finished = asyncio.get_running_loop().create_future()
+        source = NS(last_packet=None)
+        with patch.object(handler, 'PLAYBACK_IDLE_TIMEOUT', 0.1):
+            waiter = asyncio.create_task(handler._wait_for_playback(finished, source))
+            try:
+                for _ in range(12):
+                    await original_sleep(0.02)
+                    source.last_packet = handler.time.perf_counter()
+                self.assertFalse(waiter.done())
+            finally:
+                finished.set_result(None)
+                await waiter
+
+    async def test_stalled_playback_times_out_after_last_packet(self):
+        finished = asyncio.get_running_loop().create_future()
+        source = NS(last_packet=handler.time.perf_counter())
+        with patch.object(handler, 'PLAYBACK_IDLE_TIMEOUT', 0.01):
+            with self.assertRaises(TimeoutError):
+                await handler._wait_for_playback(finished, source)
+
     async def test_playback_timeout_ignores_late_callback(self):
-        source = Mock()
+        source = Mock(last_packet=None)
         errors = []
         loop = asyncio.get_running_loop()
         previous_handler = loop.get_exception_handler()
         loop.set_exception_handler(lambda loop, context: errors.append(context))
         try:
             with patch.object(handler, 'StreamingOpusAudio', return_value=source), \
-                 patch.object(handler, 'PLAYBACK_TIMEOUT', 0.001):
+                 patch.object(handler, 'PLAYBACK_IDLE_TIMEOUT', 0.001):
                 await handler.play_audio(self.voice, Mock(opus=None, cache_hit=False))
                 await original_sleep(0)
             self.assertEqual(errors, [])

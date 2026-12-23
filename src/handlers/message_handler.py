@@ -21,7 +21,7 @@ from src.utils.access import connection_issue
 logger = logging.getLogger(__name__)
 MAX_QUEUE_SIZE = 20
 FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
-PLAYBACK_TIMEOUT = 60.0
+PLAYBACK_IDLE_TIMEOUT = 60.0
 FFMPEG_SLOT = asyncio.Semaphore(1)
 NAME_INTERVAL = 10.0
 IDLE_TIMEOUT = 300
@@ -108,6 +108,21 @@ def get_tts_engine(guild_id: int, config: Config) -> EdgeTTSEngine:
     return tts_engines[guild_id]
 
 
+async def _wait_for_playback(finished: asyncio.Future, source) -> None:
+    """정상 재생 중에는 길이와 무관하게 기다립니다. 패킷마다 타이머를 만들지 않습니다."""
+    started = time.perf_counter()
+    remaining = PLAYBACK_IDLE_TIMEOUT
+    while not finished.done():
+        done, _ = await asyncio.wait({finished}, timeout=remaining)
+        if done:
+            break
+        last = source.last_packet or started
+        remaining = PLAYBACK_IDLE_TIMEOUT - (time.perf_counter() - last)
+        if remaining <= 0:
+            raise TimeoutError("음성 패킷 생성이 중단되었습니다.")
+    await finished
+
+
 async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
     loop = asyncio.get_running_loop()
     finished = loop.create_future()
@@ -132,7 +147,7 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
             speech.encoder_started = time.perf_counter()
             source = StreamingOpusAudio(speech, executable=FFMPEG_EXECUTABLE)
         voice_client.play(source, after=after_callback)
-        await asyncio.wait_for(finished, timeout=PLAYBACK_TIMEOUT)
+        await _wait_for_playback(finished, source)
         if (speech.opus is None and speech.complete and source.finished
                 and source.recording):
             audio_cache.put(speech.key, source.recording, opus=True, guild_id=speech.guild_id,
@@ -148,6 +163,8 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
         metrics.observe(speech, None)
         return False
     finally:
+        # 중단 직후 플레이어 스레드에서 도착하는 콜백을 무시합니다.
+        finished.cancel()
         if source is not None:
             if voice_client.source is source:
                 voice_client.stop()

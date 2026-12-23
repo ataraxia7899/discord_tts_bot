@@ -73,14 +73,22 @@ class PronunciationTests(unittest.TestCase):
 
 
 class ChatSafetyTests(unittest.TestCase):
-    def test_sensitive_and_room_numbers(self):
-        for value in ('인증번호 123456', '비밀번호: abc', '비번=abcd', 'OTP 1234',
-                      'https://discord.com/api/webhooks/0/example',
+    def test_password_and_code_conversations_are_read(self):
+        for value in ('비밀번호 바꾸자', '인증번호 안 왔어', '비번 까먹음', '비밀번호 설정했어?',
+                      '비밀번호: abc', '비번=abcd', 'OTP 1234', '인증번호 123456',
+                      '인증\u200b번호123456', '비밀번호는 12345', '일회용 암호 알려줘'):
+            with self.subTest(value=value):
+                self.assertTrue(message_text(message(value), False))
+        self.assertEqual(message_text(message('방 코드 032'), False), '방 코드 영 삼 이')
+        self.assertEqual(message_text(message('||비밀번호: abc||'), False), '스포일러')
+
+    def test_tokens_and_webhooks_stay_blocked(self):
+        for value in ('https://discord.com/api/webhooks/0/example',
+                      'https://discordapp.com/api/v10/webhooks/0/example',
                       'a' * 24 + '.' + 'b' * 6 + '.' + 'c' * 30,
-                      '인증\u200b번호123456', '비밀번호는 12345', 'api_key: example'):
+                      'ghp_' + 'x' * 32, 'sk-' + 'x' * 32, 'api_key: example'):
             with self.subTest(value=value):
                 self.assertIsNone(message_text(message(value), False))
-        self.assertEqual(message_text(message('방 코드 032'), False), '방 코드 영 삼 이')
 
     def test_attachments_links_and_poll(self):
         msg = message('https://example.org https://example.net')
