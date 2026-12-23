@@ -12,11 +12,12 @@ TTS 변환 전 텍스트를 전처리하는 기능을 제공합니다.
 import re
 from typing import Dict, Optional
 
+from .pronunciation import TIMESTAMP, pronounce, timestamp
+
 # 정규식 패턴 (모듈 레벨에서 컴파일하여 성능 향상)
 URL_PATTERN = re.compile(r'https?://\S+', re.IGNORECASE)
 DISCORD_EMOJI_PATTERN = re.compile(r'<a?:(\w+):\d+>')
-SPOILER_PATTERN = re.compile(r'\|\|(.+?)\|\|')
-NUMBER_PATTERN = re.compile(r'\d+')
+SPOILER_PATTERN = re.compile(r'\|\|.*?(?:\|\||\Z)', re.S)
 KOREAN_CONTENT_PATTERN = re.compile(r'[가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]')
 
 # 멘션 패턴
@@ -29,7 +30,7 @@ EVERYONE_PATTERN = re.compile(r'@everyone', re.IGNORECASE)
 HERE_PATTERN = re.compile(r'@here', re.IGNORECASE)
 
 # 코드 블록 패턴
-CODE_BLOCK_PATTERN = re.compile(r'```[\s\S]*?```')  # 멀티라인 코드 블록
+CODE_BLOCK_PATTERN = re.compile(r'```[\s\S]*?(?:```|\Z)')  # 멀티라인 코드 블록
 INLINE_CODE_PATTERN = re.compile(r'`[^`]+`')  # 인라인 코드
 
 # 특수문자/마크다운 패턴
@@ -50,6 +51,11 @@ KOREAN_ABBREVIATIONS: Dict[str, str] = {
     'ㅇㅋ': '오키',
     'ㄱ': '고',
     'ㄱㄱ': '고고',
+    'ㄱㄱㄱ': '고고고',
+    'ㅈㅈ': '지지',
+    'ㄴㅇㅅ': '나이스',
+    'ㅠㅠ': '흐엉',
+    'ㅠㅠㅠ': '흐엉',
     'ㄴ': '노',
     'ㄴㄴ': '노노',
     'ㄹㅇ': '리얼',
@@ -66,7 +72,6 @@ KOREAN_ABBREVIATIONS: Dict[str, str] = {
     'ㅎㄷㄷ': '후덜덜',
     'ㅗㅜㅑ': '오우야',
     'ㅂㄷㅂㄷ': '부들부들',
-    'ㄷㄷ': '덜덜',
     
     # 축약 표현
     'ㅂㅂ': '바이바이',
@@ -89,8 +94,8 @@ KOREAN_ABBREVIATIONS: Dict[str, str] = {
     'ㅈㄴ': '존나',
     
     # 시간/대기 관련
-    'ㄱㄷ': '기달',
-    'ㄱㄷㄱㄷ': '기달기달',
+    'ㄱㄷ': '기다려',
+    'ㄱㄷㄱㄷ': '기다려 기다려',
     'ㅈㅁ': '잠만',
     
     # 감정/평가 표현
@@ -143,10 +148,6 @@ DOUBLE_CONSONANTS: Dict[str, str] = {
 # 이미지 확장자
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg')
 
-# 숫자 한글 변환
-KOREAN_NUMBERS = {'0': '영', '1': '일', '2': '이', '3': '삼', '4': '사',
-                  '5': '오', '6': '육', '7': '칠', '8': '팔', '9': '구'}
-
 
 def expand_double_consonants(text: str) -> str:
     """겹자음을 분리된 자음으로 변환합니다."""
@@ -170,7 +171,7 @@ def shorten_repeated_chars(text: str, max_repeat: int = 3) -> str:
     count = 0
     
     for char in text:
-        if char == prev_char:
+        if char == prev_char and not char.isdecimal():
             count += 1
             if count <= max_repeat:
                 result.append(char)
@@ -182,22 +183,13 @@ def shorten_repeated_chars(text: str, max_repeat: int = 3) -> str:
     return ''.join(result)
 
 
-def convert_numbers_to_readable(text: str) -> str:
-    """4자리 이상 연속 숫자를 개별 발음으로 변환합니다."""
-    def replace_number(match: re.Match) -> str:
-        num = match.group(0)
-        if len(num) >= 4:
-            return ' '.join(KOREAN_NUMBERS.get(d, d) for d in num)
-        return num
-    
-    return NUMBER_PATTERN.sub(replace_number, text)
-
-
 def process_urls(text: str) -> str:
     """URL을 이미지 또는 링크로 변환합니다."""
     def replace_url(match: re.Match) -> str:
-        url = match.group(0).lower()
-        if any(url.endswith(ext) for ext in IMAGE_EXTENSIONS):
+        url = match.group(0).lower().split('?')[0].split('#')[0]
+        if url.endswith('.gif'):
+            return '움짤'
+        if url.endswith(IMAGE_EXTENSIONS):
             return '이미지'
         return '링크'
     
@@ -206,7 +198,9 @@ def process_urls(text: str) -> str:
 
 def process_discord_emoji(text: str) -> str:
     """Discord 커스텀 이모지를 이름으로 변환합니다."""
-    return DISCORD_EMOJI_PATTERN.sub(r'\1', text)
+    def name(match):
+        return re.sub(r'[_\d]+', ' ', match[1]).strip() or '이모지'
+    return DISCORD_EMOJI_PATTERN.sub(name, text)
 
 
 def process_spoiler(text: str) -> str:
@@ -286,46 +280,20 @@ def remove_markdown(text: str) -> str:
 
 
 def process_special_chars(text: str) -> str:
-    """특수기호를 읽기 가능한 텍스트로 변환합니다."""
-    # 긴 키부터 처리하여 복수문자 매칭 우선
-    for char, reading in sorted(SPECIAL_CHARS.items(), key=lambda x: -len(x[0])):
-        text = text.replace(char, reading)
-    return text
+    text = re.sub(r'([?!])\1+', r'\1', text.strip())
+    if re.fullmatch(r'[?!]+', text):
+        return ' '.join(SPECIAL_CHARS[c] for c in text)
+    return text.replace('^^', SPECIAL_CHARS['^^'])
 
 
 def preprocess_text(text: str) -> Optional[str]:
-    """
-    TTS 변환 전 텍스트를 전처리합니다.
-    
-    처리 순서:
-    1. 스포일러 태그 처리
-    2. 코드 블록 처리
-    3. 멘션 처리 (사용자, 채널, 역할, @everyone, @here)
-    4. URL/이미지 처리
-    5. Discord 이모지 처리
-    6. 마크다운 장식 문자 제거
-    7. 반복 문자 단축
-    8. 겹자음 변환
-    9. 초성 약어 변환
-    10. 숫자 읽기 개선
-    11. 빈 메시지 필터링
-    """
     if not text:
         return None
-    
-    text = process_spoiler(text)
-    text = remove_code_blocks(text)
-    text = process_mentions(text)
-    text = process_urls(text)
-    text = process_discord_emoji(text)
-    text = remove_markdown(text)
-    text = shorten_repeated_chars(text, max_repeat=3)
-    text = expand_double_consonants(text)
-    text = process_jamo_abbreviations(text)
-    text = process_special_chars(text)
-    text = convert_numbers_to_readable(text)
-    
-    if is_empty_message(text):
-        return None
-    
-    return text.strip()
+    text = remove_code_blocks(process_spoiler(text))
+    text = TIMESTAMP.sub(timestamp, text)
+    text = process_mentions(process_urls(text))
+    text = remove_markdown(process_discord_emoji(text))
+    text = shorten_repeated_chars(text)
+    text = pronounce(expand_double_consonants(text))
+    text = process_special_chars(process_jamo_abbreviations(text))
+    return None if is_empty_message(text) else text.strip()

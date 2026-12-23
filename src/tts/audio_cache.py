@@ -22,6 +22,10 @@ class AudioCache:
 
     def __init__(self):
         self._files: OrderedDict[bytes, BinaryIO] = OrderedDict()
+        self._opus: set[bytes] = set()
+
+    def has_opus(self, key: bytes | None) -> bool:
+        return key in self._opus
 
     def get(self, key: bytes | None) -> bytes | None:
         if key is None or key not in self._files:
@@ -39,15 +43,18 @@ class AudioCache:
         return None
 
     def _discard(self, key: bytes) -> None:
+        self._opus.discard(key)
         try:
             self._files.pop(key).close()
         except OSError:
             logger.warning("음성 캐시 정리 실패", exc_info=True)
 
-    def put(self, key: bytes | None, data: bytes | bytearray) -> None:
-        if key is None or not data or len(data) > MAX_CLIP_BYTES or key in self._files:
+    def put(self, key: bytes | None, data: bytes | bytearray, *, opus=False) -> None:
+        if key is None or not data or len(data) > MAX_CLIP_BYTES:
             return
-        if len(self._files) >= MAX_ENTRIES:
+        if key in self._files and (not opus or key in self._opus):
+            return
+        if key not in self._files and len(self._files) >= MAX_ENTRIES:
             self._discard(next(iter(self._files)))
         try:
             clip = tempfile.TemporaryFile()
@@ -57,7 +64,11 @@ class AudioCache:
             except OSError:
                 clip.close()
                 raise
+            if key in self._files:
+                self._discard(key)
             self._files[key] = clip
+            if opus:
+                self._opus.add(key)
         except OSError:
             logger.warning("음성 캐시 저장 실패", exc_info=True)
 

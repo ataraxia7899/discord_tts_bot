@@ -230,7 +230,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             for index in range(handler.MAX_QUEUE_SIZE):
                 self.assertTrue(handler.enqueue_tts(1, str(index), self.voice, self.config, self.state))
             self.assertFalse(handler.enqueue_tts(1, 'overflow', self.voice, self.config, self.state))
-        self.assertEqual(self.state.queue.qsize(), handler.MAX_QUEUE_SIZE)
+        self.assertEqual(len(self.state.queue), handler.MAX_QUEUE_SIZE)
 
     async def test_failed_generation_never_starts_ffmpeg_and_next_message_can_play(self):
         async def generation(text, receive):
@@ -336,7 +336,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_playback_stops_source_and_cleans_audio(self):
         source = Mock()
         with patch.object(handler, 'StreamingOpusAudio', return_value=source):
-            task = asyncio.create_task(handler.play_audio(self.voice, Mock()))
+            task = asyncio.create_task(handler.play_audio(self.voice, Mock(opus=None)))
             await original_sleep(0)
             self.assertIs(self.voice.source, source)
             task.cancel()
@@ -409,7 +409,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.object(handler, 'StreamingOpusAudio', return_value=source), \
                  patch.object(handler, 'PLAYBACK_TIMEOUT', 0.001):
-                await handler.play_audio(self.voice, Mock())
+                await handler.play_audio(self.voice, Mock(opus=None))
                 await original_sleep(0)
             self.assertEqual(errors, [])
             source.cleanup.assert_called_once()

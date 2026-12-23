@@ -118,3 +118,29 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.collect(), b'ok')
             self.assertEqual(await self.collect(), b'oktail')
             self.assertEqual(factory.call_count, 4)
+
+    async def test_other_guild_can_generate_during_connection_backoff(self):
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def sleep(delay):
+            waiting.set()
+            await release.wait()
+
+        async def success():
+            yield {'type': 'audio', 'data': b'ok'}
+
+        with patch.object(edge.asyncio, 'sleep', sleep), patch.object(
+            edge.edge_tts, 'Communicate',
+            side_effect=[aiohttp.ClientConnectionError(), NS(stream=success), NS(stream=success)]
+        ):
+            first = Speech(1, self.engine, 'first')
+            await asyncio.wait_for(waiting.wait(), 1)
+            other = Speech(2, self.engine, 'other')
+            try:
+                await asyncio.wait_for(other.task, 1)
+                self.assertTrue(other.complete)
+            finally:
+                release.set()
+                await asyncio.wait_for(first.task, 1)
+            self.assertTrue(first.complete)

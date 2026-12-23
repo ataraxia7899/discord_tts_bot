@@ -105,7 +105,7 @@ def register_commands(bot):
             
             embed = discord.Embed(
                 title="🔇 TTS 비활성화",
-                description="TTS 기능이 비활성화되었습니다.",
+                description="TTS를 껐어요. 음성 설정은 다시 켤 때도 유지됩니다.",
                 color=discord.Color.red()
             )
             embed.add_field(name="서버", value=interaction.guild.name, inline=True)

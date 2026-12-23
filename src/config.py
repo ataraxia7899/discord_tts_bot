@@ -119,15 +119,14 @@ class Config:
         self._update_guild_settings(guild_id, channel_id=channel_id)
     
     def remove_guild_settings(self, guild_id: int) -> None:
-        """길드의 TTS 설정을 제거합니다."""
+        """활성 채널만 해제하고 음성 환경 설정은 보존합니다."""
         if guild_id in self.guild_settings:
-            candidate = deepcopy(self.guild_settings)
-            del candidate[guild_id]
-            self._save_settings(candidate)
+            self._update_guild_settings(guild_id, channel_id=None)
     
     def get_guild_settings(self, guild_id: int) -> Optional[Dict[str, Any]]:
         """길드의 TTS 설정을 조회합니다."""
-        return self.guild_settings.get(guild_id)
+        settings = self.guild_settings.get(guild_id)
+        return settings if settings and settings.get('channel_id') is not None else None
     
     # 음성 설정
     def set_voice(self, guild_id: int, voice: str) -> None:

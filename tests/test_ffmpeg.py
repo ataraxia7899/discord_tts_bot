@@ -110,3 +110,28 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
         writer.join(timeout=1)
         self.assertFalse(writer.is_alive())
         self.assertIsNone(state.worker)
+
+    async def test_finished_audio_replays_identical_packets_without_ffmpeg_or_edge(self):
+        engine = NS(voice='test', rate='0', pitch='0', stream=self.stream)
+        self.release.set()
+        with patch('discord.voice_client.AudioPlayer', LocalPlayer):
+            first = Speech(1, engine, '다시')
+            await first.task
+            # 재생 도중 같은 문장이 미리 생성된 경우도 검증합니다.
+            prepared = Speech(1, engine, '다시')
+            await prepared.task
+            self.assertIsNone(prepared.opus)
+            await asyncio.wait_for(handler.play_audio(self.client, first), 3)
+            self.assertGreater(len(self.client.packets), 95)
+            prepared.refresh_opus()
+            self.assertTrue(prepared.opus)
+            with patch.object(handler, 'StreamingOpusAudio') as ffmpeg, \
+                 patch.object(engine, 'stream') as stream:
+                second = Speech(1, engine, '다시')
+                await second.task
+                for speech in (prepared, second):
+                    other = LocalClient()
+                    await asyncio.wait_for(handler.play_audio(other, speech), 3)
+                    self.assertEqual(other.packets, self.client.packets)
+                stream.assert_not_called()
+                ffmpeg.assert_not_called()

@@ -1,13 +1,51 @@
-"""음성 채널 자동 퇴장 시 생성·재생 작업도 함께 정리합니다."""
-from src.handlers.message_handler import disconnect_playback
+"""퇴장, 채널 이동, 연결 손실 시 이전 채널의 음성이 새 채널로 넘어가지 않게 합니다."""
+from src.handlers.message_handler import (
+    _clear_playback_locked, get_playback_state, invalidate_engine_cache, playback_states,
+)
 
 
 def register_voice_handler(bot):
     @bot.event
     async def on_voice_state_update(member, before, after):
-        if member.bot:
+        if before.channel == after.channel or not before.channel:
             return
-        voice_client = member.guild.voice_client
-        if (voice_client and before.channel == voice_client.channel
-                and len(voice_client.channel.members) == 1):
-            await disconnect_playback(member.guild.id, voice_client)
+        guild = member.guild
+        client = guild.voice_client
+        moved_bot = member.id == bot.user.id
+        if not moved_bot and (member.bot or not client or before.channel != client.channel):
+            return
+        state = get_playback_state(guild.id)
+        async with state.lock:
+            client = guild.voice_client
+            if moved_bot:
+                if state.channel_id is not None and state.channel_id != before.channel.id:
+                    return
+                await _clear_playback_locked(state, client)
+                state.channel_id = after.channel.id if after.channel else None
+                invalidate_engine_cache(guild.id)
+                if not after.channel:
+                    return
+            elif client and before.channel == client.channel:
+                state.revise(lambda item: item.author_id == member.id)
+            else:
+                return
+            channel = after.channel if moved_bot else before.channel
+            if client and not any(not user.bot for user in channel.members):
+                await _clear_playback_locked(state, client)
+                await client.disconnect()
+
+    @bot.event
+    async def on_guild_channel_delete(channel):
+        guild = channel.guild
+        state = playback_states.get(guild.id)
+        client = guild.voice_client
+        if not (state and state.channel_id == channel.id) and not (client and client.channel == channel):
+            return
+        state = get_playback_state(guild.id)
+        async with state.lock:
+            if state.channel_id not in (None, channel.id):
+                return
+            await _clear_playback_locked(state, client)
+            if client and client.channel == channel:
+                await client.disconnect(force=True)
+            invalidate_engine_cache(guild.id)

@@ -66,9 +66,9 @@ class EdgeTTSEngine(TTSEngine):
     async def _request(self, text: str, target: Path | Callable[[bytes], None]) -> None:
         global _cooldown_until
         started = False
-        # 모든 길드의 요청을 직렬화합니다. 백오프 중에도 슬롯을 유지합니다.
-        async with _generation_semaphore:
-            for attempt in range(MAX_RETRIES + 1):
+        # 429만 공통으로 기다립니다. 일반 연결 오류 대기는 슬롯 밖에서 처리합니다.
+        for attempt in range(MAX_RETRIES + 1):
+            async with _generation_semaphore:
                 remaining = _cooldown_until - asyncio.get_running_loop().time()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
@@ -115,5 +115,5 @@ class EdgeTTSEngine(TTSEngine):
                         "TTS 요청 실패 (%s, status=%s). %.1f초 후 재시도 %s/%s",
                         type(error).__name__, status, delay, attempt + 1, MAX_RETRIES,
                     )
-                    if status != 429:
-                        await asyncio.sleep(delay)
+            if status != 429:
+                await asyncio.sleep(delay)
