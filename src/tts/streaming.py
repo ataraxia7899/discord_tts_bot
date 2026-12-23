@@ -4,10 +4,9 @@ import logging
 import subprocess
 from time import perf_counter
 from queue import SimpleQueue
-from threading import Lock
+from threading import Event, Lock
 
 import discord
-import imageio_ffmpeg
 
 from .audio_cache import MAX_CLIP_BYTES, audio_cache, cache_key
 from .edge_tts_engine import EdgeTTSEngine
@@ -16,17 +15,10 @@ logger = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 512 * 1024
 
 
-def _input_pacing() -> str:
-    # 처음부터 속도를 제한하면 짧은 문장의 첫 패킷이 늦어집니다.
-    # 구버전 FFmpeg나 버전을 확인할 수 없는 배포본은 기존 입력 방식을 유지합니다.
-    try:
-        major = int(imageio_ffmpeg.get_ffmpeg_version().split('.')[0])
-    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
-        return ''
-    return '-readrate 1 -readrate_initial_burst 0.65' if major >= 7 else ''
-
-
-INPUT_PACING = _input_pacing()
+# edge-tts 7.3.1의 출력은 24kHz 모노 48kbps 고정 비트레이트 MP3입니다.
+MP3_BYTES_PER_SECOND = 48000 // 8
+INITIAL_BYTES = 4096  # 약 0.68초
+BATCH_BYTES = MP3_BYTES_PER_SECOND // 4
 
 
 class Speech:
@@ -135,10 +127,11 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         self.recording = bytearray() if speech.key else None
         self.finished = False
         self._cleanup_lock = Lock()
+        self._closed = Event()
         self._chunks = speech.chunks
         super().__init__(
             speech.chunks, pipe=True, executable=executable, bitrate=64,
-            before_options=f"-f mp3 -probesize 1024 -analyzeduration 1 -threads 1 {INPUT_PACING}",
+            before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
             options="-threads 1 -compression_level 3 -page_duration 20000 -flush_packets 1",
         )
 
@@ -149,9 +142,28 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
             return
         try:
             with stdin:
+                # 첫 조각은 즉시 전달하고, 앞서 받은 데이터만 250ms 분량씩 나눕니다.
+                # 다음 전송 시각은 절대 시각으로 계산해 반복 대기의 오차를 누적하지 않습니다.
+                started = perf_counter()
+                remaining = INITIAL_BYTES
+                sent = 0
                 while data := chunks.get():
-                    stdin.write(data)
-                    stdin.flush()
+                    view = memoryview(data)
+                    while view:
+                        if self._closed.is_set():
+                            return
+                        if not remaining:
+                            due = started + (sent - INITIAL_BYTES + BATCH_BYTES) / MP3_BYTES_PER_SECOND
+                            delay = due - perf_counter()
+                            if delay > 0 and self._closed.wait(delay):
+                                return
+                            remaining = BATCH_BYTES
+                        size = min(remaining, len(view))
+                        stdin.write(view[:size])
+                        stdin.flush()
+                        sent += size
+                        remaining -= size
+                        view = view[size:]
         except (OSError, ValueError):
             # 재생 중단 시 FFmpeg가 먼저 종료될 수 있습니다.
             if not self._stopped:
@@ -172,6 +184,7 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         with self._cleanup_lock:
             if not getattr(self, "_process", None):
                 return
+            self._closed.set()
             self._chunks.put(b'')
             process = self._process
             super().cleanup()

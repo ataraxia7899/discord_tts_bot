@@ -193,13 +193,51 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(edge._outage_count, 0)
 
 
-class InputPacingTests(unittest.TestCase):
-    def test_pacing_requires_compatible_ffmpeg(self):
-        from src.tts.streaming import _input_pacing
-        for version in ('6.0', 'git-snapshot', 'unknown'):
-            with patch('imageio_ffmpeg.get_ffmpeg_version', return_value=version):
-                self.assertEqual(_input_pacing(), '')
-        with patch('imageio_ffmpeg.get_ffmpeg_version', side_effect=OSError()):
-            self.assertEqual(_input_pacing(), '')
-        with patch('imageio_ffmpeg.get_ffmpeg_version', return_value='7.0.2-static'):
-            self.assertIn('-readrate_initial_burst', _input_pacing())
+class WriterTests(unittest.TestCase):
+    def run_writer(self, *pieces, cancel=False, elapsed=0):
+        from queue import SimpleQueue
+        from unittest.mock import MagicMock
+        from src.tts.streaming import StreamingOpusAudio
+
+        chunks = SimpleQueue()
+        for piece in (*pieces, b''):
+            chunks.put(piece)
+        pipe = MagicMock()
+        stopped = MagicMock()
+        stopped.is_set.return_value = False
+        waits = []
+        now = 10.0
+
+        def wait(delay):
+            nonlocal now
+            waits.append(delay)
+            now += delay
+            return cancel
+
+        stopped.wait.side_effect = wait
+        source = NS(_stdin=pipe, _closed=stopped)
+        with patch('src.tts.streaming.perf_counter', side_effect=lambda: now) as clock:
+            if elapsed:
+                clock.side_effect = [now, now + elapsed]
+            StreamingOpusAudio._pipe_writer(source, chunks)
+        return [bytes(call.args[0]) for call in pipe.write.call_args_list], waits
+
+    def test_fragmented_audio_keeps_order_and_initial_burst(self):
+        from src.tts.streaming import INITIAL_BYTES, BATCH_BYTES
+        data = bytes(range(256)) * 27
+        pieces, waits = self.run_writer(data[:100], data[100:3000], data[3000:])
+        self.assertEqual(b''.join(pieces), data)
+        self.assertEqual(list(map(len, pieces[:4])), [100, 2900, INITIAL_BYTES - 3000, BATCH_BYTES])
+        self.assertEqual(waits, [0.25, 0.25])
+
+    def test_no_extra_delay_for_short_or_late_input(self):
+        self.assertEqual(self.run_writer(b'first'), ([b'first'], []))
+        pieces, waits = self.run_writer(bytes(5000), elapsed=1)
+        self.assertEqual(b''.join(pieces), bytes(5000))
+        self.assertFalse(waits)
+
+    def test_cancellation_interrupts_wait_before_next_write(self):
+        from src.tts.streaming import INITIAL_BYTES
+        pieces, waits = self.run_writer(bytes(7000), cancel=True)
+        self.assertEqual(waits, [0.25])
+        self.assertEqual(pieces, [bytes(INITIAL_BYTES)])
