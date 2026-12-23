@@ -1,15 +1,19 @@
 """Edge TTS 수신 작업과 discord.py의 FFmpeg 입력 스레드를 연결합니다."""
 import asyncio
 import logging
+import shlex
+import tempfile
 import subprocess
 from time import perf_counter, sleep
+from collections import deque
 from queue import SimpleQueue
 from threading import Event, Lock
 
 import discord
 
 from .audio_cache import MAX_CLIP_BYTES, audio_cache, cache_key
-from .edge_tts_engine import EdgeTTSEngine
+from .edge_tts_engine import EdgeTTSEngine, request_start
+from .metrics import PlaybackTrace
 
 logger = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 512 * 1024
@@ -18,13 +22,40 @@ MAX_AUDIO_BYTES = 512 * 1024
 # edge-tts 7.3.1의 출력은 24kHz 모노 48kbps 고정 비트레이트 MP3입니다.
 MP3_BYTES_PER_SECOND = 48000 // 8
 INITIAL_BYTES = 4096  # 약 0.68초
-BATCH_BYTES = MP3_BYTES_PER_SECOND // 4
+BATCH_BYTES = MP3_BYTES_PER_SECOND // 10
+SHORT_CLIP_BYTES = MP3_BYTES_PER_SECOND * 3
 
 # 첫 소리 앞의 무음만 줄입니다. 약한 첫 자음을 위해 직전 60ms까지 보존합니다.
 LEADING_SILENCE_FILTER = (
     "silenceremove=start_periods=1:start_threshold=-56dB:"
     "start_silence=0.060:detection=peak:window=0.005"
 )
+
+
+# 전체가 도착한 짧은 음성만 역순으로 끝을 검사한 뒤 원래 순서로 되돌립니다.
+# 중간의 쉼과 약한 끝소리를 남기기 위해 마지막 감지 지점 뒤 180ms를 보존합니다.
+TRAILING_SILENCE_FILTER = (
+    "areverse,silenceremove=start_periods=1:start_threshold=-56dB:"
+    "start_silence=0.180:detection=peak:window=0.005,areverse"
+)
+ONSET_FILTER = (
+    "silencedetect=noise=-50dB:d=0.010,"
+    r"ametadata=mode=print:file='pipe\:2':direct=1:enable='lt(t,1)'"
+)
+
+
+def first_sound(lines: bytes) -> float | None:
+    """FFmpeg가 첫 1초 동안 감지한 시작 무음의 종료 시각입니다."""
+    for line in lines.splitlines():
+        try:
+            if line.startswith(b'lavfi.silence_start=') and float(line.split(b'=')[1]) > 0:
+                return 0.0
+            if line.startswith(b'lavfi.silence_end='):
+                offset = float(line.split(b'=')[1])
+                return offset if 0 <= offset <= 1 else None
+        except ValueError:
+            return None
+    return None if b'lavfi.silence_start=' in lines else 0.0
 
 
 class PacketClock:
@@ -34,6 +65,10 @@ class PacketClock:
         self.due = self.previous = None
         self.late = 0
         self.max_gap = 0.0
+        self.worst_at = None
+        self.start_times = []
+        self.count = 0
+        self.first_late = None
 
     def tick(self) -> float:
         now = perf_counter()
@@ -43,9 +78,16 @@ class PacketClock:
                 sleep(due - now)
                 now = perf_counter()
             gap = now - self.previous
-            self.max_gap = max(self.max_gap, gap)
+            if gap > self.max_gap:
+                self.max_gap = gap
+                self.worst_at = now - self.start_times[0]
             if gap > 0.060:
                 self.late += 1
+                if self.first_late is None:
+                    self.first_late = now - self.start_times[0]
+        if self.count < 52:
+            self.start_times.append(now)
+        self.count += 1
         self.previous = now
         # 작은 스케줄링 오차는 누적하지 않고, 큰 지연 뒤에는 기준 시각을 옮깁니다.
         self.due = max(now + 0.018, due + 0.020) if due is not None else now + 0.020
@@ -60,6 +102,9 @@ class Speech:
         self.started = perf_counter()
         self.received = received if received is not None else self.started
         self.first_audio = self.encoder_started = None
+        self.onset = None
+        self.ready_at = None
+        self.trace = PlaybackTrace()
         self.guild_id = guild_id
         self.message_id = message_id
         self.key = cache_key(guild_id, text, engine.voice, engine.rate, engine.pitch)
@@ -74,6 +119,11 @@ class Speech:
         self._buffer = getattr(engine, 'startup_buffer', 0.0)
         self.task = asyncio.create_task(self._produce(guild_id, engine, text))
 
+    def _mark_ready(self):
+        if self.ready_at is None:
+            self.ready_at = perf_counter()
+            self.ready.set()
+
     def _feed(self, data: bytes) -> None:
         if not data:
             return
@@ -83,8 +133,9 @@ class Speech:
             now = perf_counter()
             if self.first_audio is None:
                 self.first_audio = now
+                self.trace.request = request_start.get() or self.started
                 if self._buffer:
-                    self._buffer_timer = asyncio.get_running_loop().call_later(self._buffer, self.ready.set)
+                    self._buffer_timer = asyncio.get_running_loop().call_later(self._buffer, self._mark_ready)
             elif self.size >= 2048:
                 # 수신한 MP3 중 디코더가 먼저 읽어 두는 약 0.2초를 제외합니다.
                 available = self.size / MP3_BYTES_PER_SECOND - 0.2
@@ -92,7 +143,7 @@ class Speech:
         self.size += len(data)
         self.chunks.put(data)
         if not self._buffer_timer or self.size >= INITIAL_BYTES + self._buffer * MP3_BYTES_PER_SECOND:
-            self.ready.set()
+            self._mark_ready()
 
     async def _produce(self, guild_id: int, engine: EdgeTTSEngine, text: str) -> None:
         try:
@@ -102,6 +153,7 @@ class Speech:
                 self.cache_hit = self.complete = True
                 if audio_cache.has_opus(key):
                     self.opus = cached
+                    self.onset = audio_cache.onset(key)
                     self.size = len(cached)
                 else:
                     self._feed(cached)
@@ -128,7 +180,7 @@ class Speech:
             if self._buffer_timer:
                 self._buffer_timer.cancel()
             self.chunks.put(b'')
-            self.ready.set()
+            self._mark_ready()
 
     def forget(self):
         audio_cache.discard(self.key)
@@ -138,6 +190,7 @@ class Speech:
         # 미리 받은 MP3가 앞 문장의 재생 중 Opus로 교체된 경우도 활용합니다.
         if self.opus is None and audio_cache.has_opus(self.key):
             self.opus = audio_cache.get(self.key)
+            self.onset = audio_cache.onset(self.key)
 
     async def close(self) -> None:
         self.task.cancel()
@@ -179,11 +232,35 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         self._cleanup_lock = Lock()
         self._closed = Event()
         self._chunks = speech.chunks
+        self._packets = deque()
+        self._short = speech.complete and 0 < speech.size <= SHORT_CLIP_BYTES
+        speech.trace.trim_tail = self._short
+        filters = LEADING_SILENCE_FILTER
+        if self._short:
+            filters += ',' + TRAILING_SILENCE_FILTER
+        self._metadata = None
+        self.onset = None
+        if speech.trace.play_start is not None:
+            try:
+                self._metadata = tempfile.TemporaryFile()
+            except OSError:
+                pass  # 진단용 파일을 만들 수 없어도 재생합니다.
+            else:
+                filters += ',' + ONSET_FILTER
+        try:
+            self._start_encoder(speech, executable, filters)
+        except BaseException:
+            if self._metadata:
+                self._metadata.close()
+            raise
+
+    def _start_encoder(self, speech, executable, filters):
         super().__init__(
             speech.chunks, pipe=True, executable=executable, bitrate=64,
-            before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
+            stderr=self._metadata,
+            before_options="-filter_threads 1 -f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
             options=(
-                f"-af {LEADING_SILENCE_FILTER} "
+                f"-af {shlex.quote(filters)} "
                 "-threads 1 -compression_level 3 -page_duration 20000 -flush_packets 1"
             ),
         )
@@ -195,10 +272,11 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
             return
         try:
             with stdin:
-                # 첫 조각은 즉시 전달하고, 앞서 받은 데이터만 250ms 분량씩 나눕니다.
+                # 첫 조각은 즉시 전달하고, 앞서 받은 데이터만 100ms 분량씩 나눕니다.
                 # 다음 전송 시각은 절대 시각으로 계산해 반복 대기의 오차를 누적하지 않습니다.
                 started = perf_counter()
-                remaining = INITIAL_BYTES
+                # 역순 필터는 EOF가 필요합니다. 완성된 짧은 입력은 대기 없이 보냅니다.
+                remaining = SHORT_CLIP_BYTES if self._short else INITIAL_BYTES
                 sent = 0
                 while data := chunks.get():
                     view = memoryview(data)
@@ -241,15 +319,30 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
             self._chunks.put(b'')
             process = self._process
             super().cleanup()
+            if self._metadata:
+                self._metadata.close()
             if process.poll() is not None:
                 process.stdout.close()
 
     def read(self) -> bytes:
-        packet = super().read()
-        while packet.startswith((b'OpusHead', b'OpusTags')):
-            packet = super().read()
+        # 완성된 짧은 음성에만 최대 3개 패킷을 미리 확보합니다.
+        if not self._packets:
+            for _ in range(3 if self._short else 1):
+                packet = super().read()
+                while packet.startswith((b'OpusHead', b'OpusTags')):
+                    packet = super().read()
+                if not packet:
+                    break
+                self._packets.append(packet)
+        packet = self._packets.popleft() if self._packets else b''
         if not packet:
             self.finished = not self._stopped and self._current_error is None
+            if self.finished and self._metadata:
+                try:
+                    self._metadata.seek(0)
+                    self.onset = first_sound(self._metadata.read(2048))
+                except (OSError, ValueError):
+                    pass
         else:
             self.last_packet = self.clock.tick() if self.clock else perf_counter()
             if self.first_packet is None:

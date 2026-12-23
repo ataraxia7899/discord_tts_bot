@@ -219,7 +219,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WriterTests(unittest.TestCase):
-    def run_writer(self, *pieces, cancel=False, elapsed=0):
+    def run_writer(self, *pieces, cancel=False, elapsed=0, short=False):
         from queue import SimpleQueue
         from unittest.mock import MagicMock
         from src.tts.streaming import StreamingOpusAudio
@@ -240,10 +240,10 @@ class WriterTests(unittest.TestCase):
             return cancel
 
         stopped.wait.side_effect = wait
-        source = NS(_stdin=pipe, _closed=stopped)
+        source = NS(_stdin=pipe, _closed=stopped, _short=short)
         with patch('src.tts.streaming.perf_counter', side_effect=lambda: now) as clock:
             if elapsed:
-                clock.side_effect = [now, now + elapsed]
+                clock.side_effect = [now] + [now + elapsed] * 10
             StreamingOpusAudio._pipe_writer(source, chunks)
         return [bytes(call.args[0]) for call in pipe.write.call_args_list], waits
 
@@ -253,10 +253,11 @@ class WriterTests(unittest.TestCase):
         pieces, waits = self.run_writer(data[:100], data[100:3000], data[3000:])
         self.assertEqual(b''.join(pieces), data)
         self.assertEqual(list(map(len, pieces[:4])), [100, 2900, INITIAL_BYTES - 3000, BATCH_BYTES])
-        self.assertEqual(waits, [0.25, 0.25])
+        self.assertEqual([round(x, 3) for x in waits], [0.1] * 5)
 
     def test_no_extra_delay_for_short_or_late_input(self):
         self.assertEqual(self.run_writer(b'first'), ([b'first'], []))
+        self.assertEqual(self.run_writer(bytes(12000), short=True), ([bytes(12000)], []))
         pieces, waits = self.run_writer(bytes(5000), elapsed=1)
         self.assertEqual(b''.join(pieces), bytes(5000))
         self.assertFalse(waits)
@@ -264,5 +265,6 @@ class WriterTests(unittest.TestCase):
     def test_cancellation_interrupts_wait_before_next_write(self):
         from src.tts.streaming import INITIAL_BYTES
         pieces, waits = self.run_writer(bytes(7000), cancel=True)
-        self.assertEqual(waits, [0.25])
+        self.assertAlmostEqual(waits[0], 0.1)
+        self.assertEqual(len(waits), 1)
         self.assertEqual(pieces, [bytes(INITIAL_BYTES)])
