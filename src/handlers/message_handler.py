@@ -2,9 +2,6 @@
 import asyncio
 from dataclasses import dataclass, field
 import logging
-import os
-from pathlib import Path
-import tempfile
 from typing import Optional
 
 import discord
@@ -12,6 +9,7 @@ import imageio_ffmpeg
 
 from src.config import Config
 from src.tts import EdgeTTSEngine
+from src.tts.streaming import Speech, StreamingOpusAudio
 from src.utils.text_preprocessor import preprocess_text
 
 logger = logging.getLogger(__name__)
@@ -26,7 +24,8 @@ class PlaybackState:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(MAX_QUEUE_SIZE))
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     worker: Optional[asyncio.Task] = None
-    generation: Optional[asyncio.Task] = None
+    generation: Optional[Speech] = None
+    playing: Optional[Speech] = None
 
 
 playback_states: dict[int, PlaybackState] = {}
@@ -52,34 +51,8 @@ def get_tts_engine(guild_id: int, config: Config) -> EdgeTTSEngine:
     return tts_engines[guild_id]
 
 
-def remove_audio(filename: Optional[str]) -> None:
-    if filename:
-        try:
-            Path(filename).unlink(missing_ok=True)
-        except OSError:
-            logger.exception("임시 음성 파일 삭제 실패")
-
-
-async def generate_tts(tts_engine: EdgeTTSEngine, text: str) -> Optional[str]:
-    descriptor, filename = tempfile.mkstemp(suffix=".mp3")
-    os.close(descriptor)
-    completed = False
-    try:
-        await tts_engine.generate(text, filename)
-        if Path(filename).stat().st_size == 0:
-            raise ValueError("생성된 음성 파일이 비어 있습니다.")
-        completed = True
-        return filename
-    except Exception:
-        logger.exception("TTS 생성 실패: 이 메시지는 재생하지 않습니다.")
-        return None
-    finally:
-        if not completed:
-            remove_audio(filename)
-
-
-async def play_from_file(voice_client: discord.VoiceClient, filename: str) -> None:
-    """생성에 성공한 파일만 재생하며 취소 시 FFmpeg를 정리합니다."""
+async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> None:
+    """첫 MP3 조각부터 재생하고 취소 시 FFmpeg를 정리합니다."""
     loop = asyncio.get_running_loop()
     finished = loop.create_future()
     source = None
@@ -98,60 +71,60 @@ async def play_from_file(voice_client: discord.VoiceClient, filename: str) -> No
     try:
         if not voice_client.is_connected():
             return
-        if not Path(filename).is_file() or Path(filename).stat().st_size == 0:
-            raise ValueError("재생할 음성 파일이 없습니다.")
-        source = discord.FFmpegOpusAudio(filename, executable=FFMPEG_EXECUTABLE)
+        source = StreamingOpusAudio(speech, executable=FFMPEG_EXECUTABLE)
         voice_client.play(source, after=after_callback)
         await asyncio.wait_for(finished, timeout=PLAYBACK_TIMEOUT)
     except Exception:
-        logger.exception("TTS 파일 재생 오류")
+        logger.exception("TTS 스트리밍 재생 오류")
     finally:
-        try:
-            if source is not None:
-                if voice_client.source is source:
-                    voice_client.stop()
-                await asyncio.to_thread(source.cleanup)
-        finally:
-            remove_audio(filename)
+        if source is not None:
+            if voice_client.source is source:
+                voice_client.stop()
+            await asyncio.to_thread(source.cleanup)
 
 
 def start_next_generation(guild_id: int, state: PlaybackState, config: Config) -> None:
+    if state.generation is not None:
+        return
     try:
         text = state.queue.get_nowait()
     except asyncio.QueueEmpty:
         return
     state.queue.task_done()
-    state.generation = asyncio.create_task(generate_tts(get_tts_engine(guild_id, config), text))
+    state.generation = Speech(guild_id, get_tts_engine(guild_id, config), text)
 
 
 async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient,
                         config: Config, state: PlaybackState) -> None:
-    filename = None
     try:
         while voice_client.is_connected():
-            if state.generation is None:
-                start_next_generation(guild_id, state, config)
-            if state.generation is None:
+            start_next_generation(guild_id, state, config)
+            current = state.generation
+            if current is None:
                 break
-            filename = await state.generation
-            state.generation = None
-            if filename is None:
-                continue
+            await current.ready.wait()
             if not voice_client.is_connected():
                 break
-            # 현재 음성을 재생하는 동안 다음 메시지를 하나만 미리 생성합니다.
-            start_next_generation(guild_id, state, config)
-            await play_from_file(voice_client, filename)
-            filename = None
+            state.generation = None
+            if not current.size:
+                continue
+            state.playing = current
+            try:
+                # 수신이 끝나면 같은 문장도 방금 저장한 캐시를 사용할 수 있습니다.
+                def prefetch(_, speech=current):
+                    if state.playing is speech and voice_client.is_connected():
+                        start_next_generation(guild_id, state, config)
+
+                current.task.add_done_callback(prefetch)
+                await play_audio(voice_client, current)
+            finally:
+                state.playing = None
+                await current.close()
     except Exception:
         logger.exception("TTS 재생 작업 오류: guild_id=%s", guild_id)
     finally:
-        remove_audio(filename)
         if state.generation is not None:
-            state.generation.cancel()
-            results = await asyncio.gather(state.generation, return_exceptions=True)
-            if isinstance(results[0], str):
-                remove_audio(results[0])
+            await state.generation.close()
             state.generation = None
         state.worker = None
 
@@ -193,6 +166,8 @@ def enqueue_tts(guild_id: int, text: str, voice_client, config: Config,
         return False
     if state.worker is None or state.worker.done():
         state.worker = asyncio.create_task(play_tts_loop(guild_id, voice_client, config, state))
+    elif state.playing is not None and state.playing.task.done():
+        start_next_generation(guild_id, state, config)
     return True
 
 

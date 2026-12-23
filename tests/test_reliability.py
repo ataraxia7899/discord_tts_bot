@@ -16,6 +16,7 @@ from src.config import Config, SettingsSaveError
 from src.commands import setup as commands
 from src.handlers import message_handler as handler
 from src.tts import edge_tts_engine as engine
+from src.tts.audio_cache import audio_cache
 
 original_sleep = asyncio.sleep
 
@@ -188,26 +189,23 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         handler.playback_states.clear()
         handler.tts_engines.clear()
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        original_mkstemp = tempfile.mkstemp
-        self.patchers = [
-            patch.object(handler.tempfile, 'mkstemp', side_effect=lambda **kwargs:
-                         original_mkstemp(dir=self.directory.name, **kwargs)),
-            patch.object(handler, 'get_tts_engine', return_value=NS(generate=self.generate)),
-        ]
-        for patcher in self.patchers:
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.addCleanup(audio_cache.close)
+        patcher = patch.object(handler, 'get_tts_engine', return_value=self.engine(self.generate))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.voice = FakeVoiceClient()
         self.config = NS()
         self.state = handler.get_playback_state(1)
 
+    @staticmethod
+    def engine(stream):
+        return NS(stream=stream, voice='voice', rate='+0%', pitch='+0Hz')
+
     async def asyncTearDown(self):
         await handler.clear_playback(1, self.voice)
 
-    async def generate(self, text, filename):
-        Path(filename).write_bytes(text.encode())
+    async def generate(self, text, receive):
+        receive(text.encode())
 
     async def enqueue(self, text):
         async with self.state.lock:
@@ -216,11 +214,11 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_simultaneous_messages_have_one_worker(self):
         entered = asyncio.Event()
 
-        async def generation(text, filename):
+        async def generation(text, receive):
             entered.set()
             await asyncio.Event().wait()
 
-        with patch.object(handler, 'get_tts_engine', return_value=NS(generate=generation)), \
+        with patch.object(handler, 'get_tts_engine', return_value=self.engine(generation)), \
              patch.object(handler, 'play_tts_loop', wraps=handler.play_tts_loop) as worker:
             await asyncio.gather(self.enqueue('one'), self.enqueue('two'))
             await entered.wait()
@@ -235,80 +233,78 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.queue.qsize(), handler.MAX_QUEUE_SIZE)
 
     async def test_failed_generation_never_starts_ffmpeg_and_next_message_can_play(self):
-        async def generation(text, filename):
-            Path(filename).write_bytes(b'partial')
+        async def generation(text, receive):
             if text == 'fail':
                 raise RuntimeError('generation failed')
+            receive(b'success')
 
         played = []
 
-        async def play(voice, filename):
-            played.append(Path(filename).read_bytes())
-            handler.remove_audio(filename)
+        async def play(voice, speech):
+            played.append(speech.chunks.get_nowait())
 
-        with patch.object(handler, 'get_tts_engine', return_value=NS(generate=generation)), \
-             patch.object(handler.discord, 'FFmpegOpusAudio') as ffmpeg, \
-             patch.object(handler, 'play_from_file', play):
+        with patch.object(handler, 'get_tts_engine', return_value=self.engine(generation)), \
+             patch.object(handler, 'StreamingOpusAudio') as ffmpeg, \
+             patch.object(handler, 'play_audio', play):
             await self.enqueue('fail')
             await self.enqueue('success')
             await self.state.worker
             ffmpeg.assert_not_called()
-        self.assertEqual(played, [b'partial'])
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertEqual(played, [b'success'])
+        self.assertIsNone(self.state.playing)
 
     async def test_empty_generation_never_starts_ffmpeg(self):
-        async def generation(text, filename):
+        async def generation(text, receive):
             pass
 
-        with patch.object(handler, 'get_tts_engine', return_value=NS(generate=generation)), \
-             patch.object(handler.discord, 'FFmpegOpusAudio') as ffmpeg:
+        with patch.object(handler, 'get_tts_engine', return_value=self.engine(generation)), \
+             patch.object(handler, 'StreamingOpusAudio') as ffmpeg:
             await self.enqueue('empty')
             await self.state.worker
             ffmpeg.assert_not_called()
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertIsNone(self.state.playing)
 
-    async def test_clear_during_generation_deletes_partial_file(self):
+    async def test_clear_before_first_chunk_cancels_generation(self):
         entered = asyncio.Event()
 
-        async def generation(text, filename):
-            Path(filename).write_bytes(b'partial')
+        async def generation(text, receive):
             entered.set()
             await asyncio.Event().wait()
 
-        with patch.object(handler, 'get_tts_engine', return_value=NS(generate=generation)), \
-             patch.object(handler.discord, 'FFmpegOpusAudio') as ffmpeg:
+        with patch.object(handler, 'get_tts_engine', return_value=self.engine(generation)), \
+             patch.object(handler, 'StreamingOpusAudio') as ffmpeg:
             await self.enqueue('cancel me')
             await entered.wait()
             await handler.clear_playback(1, self.voice)
             ffmpeg.assert_not_called()
         self.assertIsNone(self.state.worker)
         self.assertIsNone(self.state.generation)
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertIsNone(self.state.playing)
 
     async def check_clear_prefetch(self, generating):
         prefetched = asyncio.Event()
         played = []
 
-        async def generation(text, filename):
-            await self.generate(text, filename)
+        async def generation(text, receive):
+            await self.generate(text, receive)
             if text == 'second':
                 prefetched.set()
                 if generating:
                     await asyncio.Event().wait()
 
-        async def play(voice, filename):
-            played.append(Path(filename).read_text())
+        async def play(voice, speech):
+            played.append(speech.chunks.get_nowait().decode())
             await asyncio.Event().wait()
 
-        with patch.object(handler, 'get_tts_engine', return_value=NS(generate=generation)), \
-             patch.object(handler, 'play_from_file', play):
+        with patch.object(handler, 'get_tts_engine', return_value=self.engine(generation)), \
+             patch.object(handler, 'play_audio', play):
             await self.enqueue('first')
             await self.enqueue('second')
             await prefetched.wait()
             await original_sleep(0)
             await handler.clear_playback(1, self.voice)
         self.assertEqual(played, ['first'])
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertIsNone(self.state.playing)
         self.assertIsNone(self.state.worker)
 
     async def test_clear_removes_completed_prefetch(self):
@@ -321,29 +317,26 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         played = []
 
-        async def play(voice, filename):
-            text = Path(filename).read_text()
+        async def play(voice, speech):
+            text = speech.chunks.get_nowait().decode()
             played.append(text)
             if text == 'old':
                 entered.set()
                 await asyncio.Event().wait()
-            handler.remove_audio(filename)
 
-        with patch.object(handler, 'play_from_file', play):
+        with patch.object(handler, 'play_audio', play):
             await self.enqueue('old')
             await entered.wait()
             await handler.clear_playback(1, self.voice)
             await self.enqueue('new')
             await self.state.worker
         self.assertEqual(played, ['old', 'new'])
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertIsNone(self.state.playing)
 
     async def test_cancelled_playback_stops_source_and_cleans_audio(self):
-        filename = Path(self.directory.name) / 'audio.mp3'
-        filename.write_bytes(b'audio')
         source = Mock()
-        with patch.object(handler.discord, 'FFmpegOpusAudio', return_value=source):
-            task = asyncio.create_task(handler.play_from_file(self.voice, str(filename)))
+        with patch.object(handler, 'StreamingOpusAudio', return_value=source):
+            task = asyncio.create_task(handler.play_audio(self.voice, Mock()))
             await original_sleep(0)
             self.assertIs(self.voice.source, source)
             task.cancel()
@@ -352,7 +345,6 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             # A late callback must be ignored after cancellation.
             await original_sleep(0)
         source.cleanup.assert_called_once()
-        self.assertFalse(filename.exists())
         self.assertIsNone(self.voice.source)
 
     async def test_clear_cancels_429_backoff_without_starting_ffmpeg(self):
@@ -366,14 +358,14 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(handler, 'get_tts_engine', return_value=engine.EdgeTTSEngine()), \
              patch.object(engine.edge_tts, 'Communicate', return_value=NS(
-                 save=AsyncMock(side_effect=response_error(429, '15')))), \
+                 stream=Mock(side_effect=response_error(429, '15')))), \
              patch.object(engine.asyncio, 'sleep', sleep), \
-             patch.object(handler.discord, 'FFmpegOpusAudio') as ffmpeg:
+             patch.object(handler, 'StreamingOpusAudio') as ffmpeg:
             await self.enqueue('rate limited')
             await sleeping.wait()
             await handler.clear_playback(1, self.voice)
             ffmpeg.assert_not_called()
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertIsNone(self.state.playing)
         self.assertGreater(engine._cooldown_until, asyncio.get_running_loop().time())
 
     async def test_new_message_waits_for_clear_cleanup(self):
@@ -382,8 +374,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         played = []
 
-        async def play(voice, filename):
-            text = Path(filename).read_text()
+        async def play(voice, speech):
+            text = speech.chunks.get_nowait().decode()
             played.append(text)
             if text == 'old':
                 playing.set()
@@ -392,9 +384,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     cleaning.set()
                     await release.wait()
-            handler.remove_audio(filename)
 
-        with patch.object(handler, 'play_from_file', play):
+        with patch.object(handler, 'play_audio', play):
             await self.enqueue('old')
             await playing.wait()
             clear_task = asyncio.create_task(handler.clear_playback(1, self.voice))
@@ -407,23 +398,20 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             await enqueue_task
             await self.state.worker
         self.assertEqual(played, ['old', 'new'])
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        self.assertIsNone(self.state.playing)
 
     async def test_playback_timeout_ignores_late_callback(self):
-        filename = Path(self.directory.name) / 'timeout.mp3'
-        filename.write_bytes(b'audio')
         source = Mock()
         errors = []
         loop = asyncio.get_running_loop()
         previous_handler = loop.get_exception_handler()
         loop.set_exception_handler(lambda loop, context: errors.append(context))
         try:
-            with patch.object(handler.discord, 'FFmpegOpusAudio', return_value=source), \
+            with patch.object(handler, 'StreamingOpusAudio', return_value=source), \
                  patch.object(handler, 'PLAYBACK_TIMEOUT', 0.001):
-                await handler.play_from_file(self.voice, str(filename))
+                await handler.play_audio(self.voice, Mock())
                 await original_sleep(0)
             self.assertEqual(errors, [])
-            self.assertFalse(filename.exists())
             source.cleanup.assert_called_once()
         finally:
             loop.set_exception_handler(previous_handler)

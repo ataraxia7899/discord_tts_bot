@@ -1,0 +1,120 @@
+"""Edge TTS 스트림 및 짧은 음성 캐시 회귀 테스트."""
+import asyncio
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import aiohttp
+
+from src.tts import audio_cache as cache
+from src.tts import edge_tts_engine as edge
+from src.tts.streaming import Speech
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.cache = cache.AudioCache()
+        self.addCleanup(self.cache.close)
+
+    def test_keys_isolate_guild_voice_rate_pitch_and_text(self):
+        args = [1, '안녕', 'voice', '+0%', '+0Hz']
+        key = cache.cache_key(*args)
+        for index, other in enumerate([2, '안녕하세요', 'voice2', '+25%', '+25Hz']):
+            changed = args.copy()
+            changed[index] = other
+            self.assertNotEqual(key, cache.cache_key(*changed))
+        self.assertIsNone(cache.cache_key(1, '가' * 33, *args[2:]))
+
+    def test_lru_and_size_limits(self):
+        with patch.object(cache, 'MAX_ENTRIES', 2):
+            self.cache.put(b'1', b'one')
+            self.cache.put(b'2', b'two')
+            self.assertEqual(self.cache.get(b'1'), b'one')
+            self.cache.put(b'3', b'three')
+            self.assertIsNone(self.cache.get(b'2'))
+            self.cache.put(b'4', b'x' * (cache.MAX_CLIP_BYTES + 1))
+            self.assertIsNone(self.cache.get(b'4'))
+            self.assertEqual(self.cache.get(b'1'), b'one')
+            self.cache.close()
+            self.assertIsNone(self.cache.get(b'3'))
+
+    def test_full_disk_does_not_fail_generation(self):
+        with patch.object(cache.tempfile, 'TemporaryFile', side_effect=OSError()), \
+             self.assertLogs(cache.logger, 'WARNING'):
+            self.cache.put(b'1', b'data')
+        self.assertIsNone(self.cache.get(b'1'))
+
+
+class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        edge._generation_semaphore = asyncio.Semaphore(1)
+        edge._cooldown_until = 0
+        self.addCleanup(cache.audio_cache.close)
+        self.engine = edge.EdgeTTSEngine()
+
+    async def collect(self, text='안녕'):
+        speech = Speech(1, self.engine, text)
+        await asyncio.wait_for(speech.task, 1)
+        return b''.join(iter(speech.chunks.get_nowait, b''))
+
+    async def test_complete_audio_reused_even_during_cooldown(self):
+        async def stream():
+            yield {'type': 'WordBoundary'}
+            yield {'type': 'audio', 'data': b'one'}
+            yield {'type': 'audio', 'data': b'two'}
+
+        with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=stream)) as factory:
+            self.assertEqual(await self.collect(), b'onetwo')
+            edge._cooldown_until = asyncio.get_running_loop().time() + 30
+            self.assertEqual(await self.collect(), b'onetwo')
+            factory.assert_called_once()
+
+    async def test_retry_empty_stream_then_success(self):
+        async def stream(data):
+            yield {'type': 'audio', 'data': data}
+
+        with patch.object(edge.edge_tts, 'Communicate', side_effect=[
+                NS(stream=lambda: stream(b'')), NS(stream=lambda: stream(b'ok'))]) as factory, \
+             patch.object(edge.asyncio, 'sleep', AsyncMock()):
+            self.assertEqual(await self.collect(), b'ok')
+            self.assertEqual(factory.call_count, 2)
+
+    async def test_no_replay_or_cache_after_partial_failure(self):
+        async def stream():
+            yield {'type': 'audio', 'data': b'partial'}
+            raise aiohttp.ClientConnectionError()
+
+        with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=stream)) as factory, \
+             self.assertLogs('src.tts.streaming', 'ERROR'):
+            self.assertEqual(await self.collect(), b'partial')
+            self.assertEqual(factory.call_count, 1)
+            self.assertEqual(await self.collect(), b'partial')
+            self.assertEqual(factory.call_count, 2)
+
+    async def test_cancelled_stream_is_not_cached(self):
+        async def stream():
+            yield {'type': 'audio', 'data': b'partial'}
+            await asyncio.Event().wait()
+
+        with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=stream)) as factory:
+            for _ in range(2):
+                speech = Speech(1, self.engine, '안녕')
+                await asyncio.wait_for(speech.ready.wait(), 1)
+                await speech.close()
+                self.assertTrue(speech.task.cancelled())
+                self.assertEqual(speech.chunks.get_nowait(), b'partial')
+                self.assertEqual(speech.chunks.get_nowait(), b'')
+            self.assertEqual(factory.call_count, 2)
+
+    async def test_long_text_bypasses_cache_and_excess_audio_is_bounded(self):
+        async def stream():
+            yield {'type': 'audio', 'data': b'ok'}
+            yield {'type': 'audio', 'data': b'tail'}
+
+        with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=stream)) as factory:
+            for _ in range(2):
+                self.assertEqual(await self.collect('가' * 33), b'oktail')
+            with patch('src.tts.streaming.MAX_AUDIO_BYTES', 4), self.assertLogs('src.tts.streaming', 'ERROR'):
+                self.assertEqual(await self.collect(), b'ok')
+            self.assertEqual(await self.collect(), b'oktail')
+            self.assertEqual(factory.call_count, 4)
