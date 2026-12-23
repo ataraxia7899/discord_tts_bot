@@ -33,7 +33,7 @@ class Utterance:
     message_id: int | None = None
     author_id: int | None = None
     name: str = ''
-    created: float = field(default_factory=time.monotonic)
+    created: float = field(default_factory=time.perf_counter)
 
 
 @dataclass
@@ -108,7 +108,7 @@ def get_tts_engine(guild_id: int, config: Config) -> EdgeTTSEngine:
     return tts_engines[guild_id]
 
 
-async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> None:
+async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
     loop = asyncio.get_running_loop()
     finished = loop.create_future()
     source = None
@@ -125,20 +125,28 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> None:
 
     try:
         if not voice_client.is_connected():
-            return
+            return False
         if speech.opus is not None:
             source = CachedOpusAudio(speech.opus)
         else:
+            speech.encoder_started = time.perf_counter()
             source = StreamingOpusAudio(speech, executable=FFMPEG_EXECUTABLE)
         voice_client.play(source, after=after_callback)
         await asyncio.wait_for(finished, timeout=PLAYBACK_TIMEOUT)
         if (speech.opus is None and speech.complete and source.finished
                 and source.recording):
-            audio_cache.put(speech.key, source.recording, opus=True)
-        metrics.observe(speech, source.first_packet)
+            audio_cache.put(speech.key, source.recording, opus=True, guild_id=speech.guild_id,
+                            message_id=speech.message_id)
+        success = speech.complete and source.first_packet is not None and (
+            speech.opus is not None or source.finished)
+        metrics.observe(speech, source.first_packet if success else None)
+        return success
     except Exception as error:
         logger.error("TTS 재생 실패: %s", type(error).__name__)
+        if speech.cache_hit:
+            audio_cache.discard(speech.key)
         metrics.observe(speech, None)
+        return False
     finally:
         if source is not None:
             if voice_client.source is source:
@@ -157,7 +165,8 @@ def start_next_generation(guild_id: int, state: PlaybackState, config: Config) -
     item = state.pending
     repeat = item.author_id == state.last_speaker and item.created - state.last_time < NAME_INTERVAL
     text = f"{item.name} 님, {item.text}" if item.name and not repeat else item.text
-    state.generation = Speech(guild_id, get_tts_engine(guild_id, config), text)
+    state.generation = Speech(guild_id, get_tts_engine(guild_id, config), text,
+                              message_id=item.message_id, received=item.created)
 
 
 async def _connect(state: PlaybackState):
@@ -174,7 +183,8 @@ async def _connect(state: PlaybackState):
 
 
 def _in_channel(client, state: PlaybackState) -> bool:
-    return client.is_connected() and (state.channel_id is None or client.channel.id == state.channel_id)
+    return bool(client and client.is_connected() and (
+        state.channel_id is None or (client.channel and client.channel.id == state.channel_id)))
 
 
 async def _wait_connected(client, state: PlaybackState) -> bool:
@@ -200,8 +210,14 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
         if state.joining:
             start_next_generation(guild_id, state, config)
             voice_client = await _connect(state)
+            if not _in_channel(voice_client, state):
+                return
+            if not any(not m.bot for m in voice_client.channel.members):
+                await voice_client.disconnect(force=True)
+                return
         while state.generation or state.pending or state.queue:
             if not await _wait_connected(voice_client, state):
+                await _warn(state, "음성 연결이 끊어졌어요. 다음 메시지에서 다시 연결합니다.")
                 break
             start_next_generation(guild_id, state, config)
             current = state.generation
@@ -216,6 +232,7 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                 await _warn(state, "음성을 생성하지 못했어요. 잠시 후 다시 시도해주세요.")
                 continue
             if not await _wait_connected(voice_client, state):
+                await _warn(state, "음성 연결이 끊어졌어요. 다음 메시지에서 다시 연결합니다.")
                 break
             if state.generation is not current:
                 continue
@@ -242,10 +259,12 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                             start_next_generation(guild_id, state, config)
 
                     current.task.add_done_callback(prefetch)
-                    await play_audio(voice_client, current)
+                    success = await play_audio(voice_client, current)
                 finally:
                     state.playing = None
                     await current.close()
+            if success is False:
+                await _warn(state, "음성 재생이 중단됐어요. 다음 메시지부터 다시 시도합니다.")
     except Exception as error:
         logger.error("TTS 연결 또는 재생 실패: guild_id=%s, error=%s", guild_id, type(error).__name__)
         await _warn(state, "음성 채널에 연결하거나 재생하지 못했어요. 채널 권한과 연결을 확인해주세요.")
@@ -317,7 +336,8 @@ def register_message_handler(bot) -> None:
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
-        if message.author.bot or not message.guild:
+        received = time.perf_counter()
+        if getattr(bot, 'shutting_down', False) or message.author.bot or not message.guild:
             return
         guild_id = message.guild.id
         settings = config.get_guild_settings(guild_id)
@@ -336,9 +356,11 @@ def register_message_handler(bot) -> None:
         if not text:
             return
         name = display_name(message.author.display_name) if read_names else ''
-        item = Utterance(text, message.id, message.author.id, name)
+        item = Utterance(text, message.id, message.author.id, name, received)
         state = get_playback_state(guild_id)
         async with state.lock:
+            if getattr(bot, 'shutting_down', False):
+                return
             settings = config.get_guild_settings(guild_id)
             if not settings or message.channel.id != settings['channel_id']:
                 return
@@ -366,10 +388,14 @@ def register_message_handler(bot) -> None:
         await notify(message, *notice)
 
     async def revise(guild_id, message_ids, message=None):
+        audio_cache.purge(guild_id, message_ids)
         state = playback_states.get(guild_id)
         if state is None:
             return
         async with state.lock:
+            for speech in (state.playing, state.generation):
+                if speech and speech.message_id in message_ids:
+                    speech.forget()
             if message is not None:
                 settings = config.get_guild_settings(guild_id)
                 if not settings or message.channel.id != settings['channel_id']:
@@ -384,9 +410,30 @@ def register_message_handler(bot) -> None:
         if not state or not state.text_channel:
             return
         async with state.lock:
+            # 다시 연결되면 discord.py가 채널 객체를 새로 만들 수 있습니다.
+            source = guild.get_channel_or_thread(state.text_channel.id)
+            if source is None:
+                await _clear_playback_locked(state, guild.voice_client)
+                state.text_channel = None
+                return
+            state.text_channel = source
             client = guild.voice_client
-            if client and connection_issue(state.text_channel, client.channel):
+            if state.joining:
+                if connection_issue(state.text_channel, state.joining):
+                    await _clear_playback_locked(state, client)
+                return
+            if state.worker and (not _in_channel(client, state)
+                                 or connection_issue(state.text_channel, client.channel)):
                 await _clear_playback_locked(state, client)
+
+    @bot.event
+    async def on_resumed():
+        for guild in bot.guilds:
+            await check_audience(guild)
+
+    @bot.event
+    async def on_thread_member_remove(member):
+        await check_audience(member.parent.guild)
 
     @bot.event
     async def on_guild_channel_update(before, after):

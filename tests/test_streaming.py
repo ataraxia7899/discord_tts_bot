@@ -166,3 +166,28 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 await self.engine.stream('테스트', lambda _: None)
         self.assertGreater(edge._cooldown_until, asyncio.get_running_loop().time())
+
+    async def test_corrupt_opus_frame_length_rebuilds_from_edge(self):
+        key = cache.cache_key(1, '안녕', self.engine.voice, self.engine.rate, self.engine.pitch)
+        cache.audio_cache.put(key, b'\x00\x08short', opus=True, guild_id=1)
+
+        async def stream():
+            yield {'type': 'audio', 'data': b'fresh'}
+        with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=stream)):
+            self.assertEqual(await self.collect(), b'fresh')
+
+    async def test_persistent_outage_backoff_resets_after_success(self):
+        async def success():
+            yield {'type': 'audio', 'data': b'ok'}
+
+        with patch.object(edge, '_outage_count', 0), patch.object(edge, 'MAX_RETRIES', 0):
+            with patch.object(edge.edge_tts, 'Communicate', side_effect=aiohttp.ClientConnectionError()):
+                for delay in (15, 30, 60, 60):
+                    edge._cooldown_until = 0
+                    with self.assertRaises(aiohttp.ClientConnectionError):
+                        await self.engine.stream('테스트', lambda _: None)
+                    self.assertAlmostEqual(edge._cooldown_until - asyncio.get_running_loop().time(), delay, delta=0.2)
+            edge._cooldown_until = 0
+            with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=success)):
+                await self.engine.stream('복구', lambda _: None)
+            self.assertEqual(edge._outage_count, 0)

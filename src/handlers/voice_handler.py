@@ -3,7 +3,8 @@ import asyncio
 import logging
 
 from src.config import Config, SettingsSaveError
-from src.utils.access import audience_allowed
+from src.tts.audio_cache import audio_cache
+from src.utils.access import connection_issue
 from src.handlers.message_handler import (
     _clear_playback_locked, get_playback_state, invalidate_engine_cache, playback_states,
 )
@@ -15,7 +16,7 @@ def register_voice_handler(bot):
         guild = member.guild
         state = playback_states.get(guild.id)
         if state and state.text_channel and after.channel and state.channel_id == after.channel.id:
-            if (not audience_allowed(state.text_channel, after.channel)
+            if (connection_issue(state.text_channel, after.channel)
                     or (member.id == bot.user.id and after.mute)):
                 async with state.lock:
                     await _clear_playback_locked(state, guild.voice_client)
@@ -24,6 +25,14 @@ def register_voice_handler(bot):
             return
         client = guild.voice_client
         moved_bot = member.id == bot.user.id
+        if not moved_bot and not member.bot and state and state.joining == before.channel:
+            async with state.lock:
+                if state.joining == before.channel:
+                    state.revise(lambda item: item.author_id == member.id)
+                    if not any(not user.bot for user in before.channel.members):
+                        await _clear_playback_locked(state, guild.voice_client)
+                    return
+            client = guild.voice_client
         if not moved_bot and (member.bot or not client or before.channel != client.channel):
             return
         state = get_playback_state(guild.id)
@@ -47,6 +56,21 @@ def register_voice_handler(bot):
                 await client.disconnect()
 
     @bot.event
+    async def on_guild_remove(guild):
+        state = playback_states.get(guild.id)
+        client = guild.voice_client
+        if state:
+            async with state.lock:
+                await _clear_playback_locked(state, client)
+                if state.idle_timer:
+                    state.idle_timer.cancel()
+                playback_states.pop(guild.id, None)
+        invalidate_engine_cache(guild.id)
+        audio_cache.purge(guild.id)
+        if client and guild.voice_client is client:
+            await client.disconnect(force=True)
+
+    @bot.event
     async def on_thread_delete(thread):
         await on_guild_channel_delete(thread)
 
@@ -60,6 +84,7 @@ def register_voice_handler(bot):
             async with state.lock:
                 await _clear_playback_locked(state, guild.voice_client)
                 state.text_channel = None
+                audio_cache.purge(guild.id)
                 invalidate_engine_cache(guild.id)
                 try:
                     await asyncio.to_thread(config.disable_if_channel, guild.id, channel.id)
@@ -75,6 +100,6 @@ def register_voice_handler(bot):
             if state.channel_id not in (None, channel.id):
                 return
             await _clear_playback_locked(state, client)
-            if client and client.channel == channel:
+            if client and guild.voice_client is client and client.channel == channel:
                 await client.disconnect(force=True)
             invalidate_engine_cache(guild.id)

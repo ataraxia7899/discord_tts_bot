@@ -115,6 +115,17 @@ class Config:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, destination)
+            # Linux에서 전원 중단 시 파일 이름 교체도 디스크에 남도록 합니다.
+            if hasattr(os, 'O_DIRECTORY'):
+                try:
+                    fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    # 이미 교체한 파일을 실패로 보고하면 메모리와 디스크가 달라집니다.
+                    logger.warning("설정 디렉터리 동기화 실패")
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -134,8 +145,11 @@ class Config:
             except (ValueError, RecursionError, FileNotFoundError):
                 if original is None and not backup.exists():
                     return
+                # 이전 버전의 백업에는 사용자가 이미 해제한 채널이 남아 있을 수 있습니다.
                 self.guild_settings = self._parse(backup.read_bytes())
-                logger.warning("마지막 정상 백업에서 서버 설정을 복구합니다.")
+                for settings in self.guild_settings.values():
+                    settings['channel_id'] = None
+                logger.warning("백업에서 음성 설정을 복구했습니다. 채널은 /setup으로 다시 켜주세요.")
             if original is not None:
                 with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.corrupt-',
                                                  delete=False) as archive:

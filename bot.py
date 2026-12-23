@@ -31,11 +31,15 @@ class TTSBot(commands.Bot):
     
     def __init__(self):
         """봇 초기화"""
-        intents = discord.Intents.default()
+        self.shutting_down = False
+        intents = discord.Intents.none()
+        intents.guilds = True
+        intents.guild_messages = True
         intents.message_content = True
         intents.voice_states = True
         
-        super().__init__(command_prefix="!", intents=intents, max_messages=100)
+        # 수정·삭제는 raw 이벤트, 답장은 메시지에 포함된 참조만 사용합니다.
+        super().__init__(command_prefix="!", intents=intents, max_messages=None)
     
     async def setup_hook(self):
         """슬래시 커맨드 트리를 디스코드 서버에 동기화합니다."""
@@ -51,6 +55,7 @@ class TTSBot(commands.Bot):
 
     async def close(self):
         """종료 시 생성 중인 음성과 FFmpeg 작업을 정리합니다."""
+        self.shutting_down = True
         try:
             for guild_id in list(playback_states):
                 guild = self.get_guild(guild_id)

@@ -30,7 +30,7 @@ class TextTests(unittest.TestCase):
             '144Hz 50ms': '백사십사 헤르츠 오십 밀리초', '3vs3 1ㄷ1': '삼대삼 일대일',
             '지금 뭐해?': '지금 뭐해?', 'ㄱㄱ!!!': '고고!', '???': '물음표',
             'ㄱㄱㄱㄱ ㅈㅈ ㄴㅇㅅ ㅠㅠㅠㅠ ㄱㄷ': '고고고 지지 나이스 흐엉 기다려',
-            'ㅋㅋㅋㅋㅋㅋ': '크크크', 'ㄲㅂ': '까비', 'ㄹㅇㅋㅋ': '레알키키',
+            'ㅋㅋㅋㅋㅋㅋ': '크크크', 'ㄲㅂ': '까비', 'ㄹㅇㅋㅋ': '리얼 크크',
             'AFK gg GGEZ LOL FPS': '에이에프케이 지지 지지이지 롤 에프피에스',
             'Discord Steam YouTube GPT': '디스코드 스팀 유튜브 지피티',
             'logger': 'logger', '<a:dance_34:12345>': 'dance',
@@ -337,3 +337,102 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.config.disable_if_channel = Mock()
         await self.bot.on_guild_channel_delete(NS(id=5, guild=self.guild))
         self.config.disable_if_channel.assert_called_once_with(11, 5)
+
+    async def test_last_user_leaves_before_join_completes(self):
+        self.guild.voice_client = None
+        started = asyncio.Event()
+
+        async def connect(**kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.room.connect = connect
+        msg = self.msg('입장 대기')
+        await self.bot.on_message(msg)
+        await asyncio.wait_for(started.wait(), 1)
+        self.room.members.clear()
+        self.room.voice_states.clear()
+        await self.bot.on_voice_state_update(msg.author, NS(channel=self.room), NS(channel=None))
+        self.assertIsNone(self.state.worker)
+        self.assertIsNone(self.state.joining)
+        self.assertFalse(self.played)
+
+    async def test_voice_room_deleted_while_joining(self):
+        self.guild.voice_client = None
+        entered = asyncio.Event()
+
+        async def connect(**kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.room.connect = connect
+        await self.bot.on_message(self.msg('입장'))
+        await asyncio.wait_for(entered.wait(), 1)
+        await self.bot.on_guild_channel_delete(self.room)
+        self.assertIsNone(self.state.worker)
+        self.assertFalse(self.played)
+
+    async def test_guild_removal_purges_only_this_guild(self):
+        await self.bot.on_message(self.msg('내용'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        key = self.state.playing.key
+        self.assertIsNotNone(audio_cache.get(key))
+        audio_cache.put(b'other', b'other guild', guild_id=12)
+        await self.bot.on_guild_remove(self.guild)
+        self.assertNotIn(11, handler.playback_states)
+        self.assertIsNone(audio_cache.get(key))
+        self.assertEqual(audio_cache.get(b'other'), b'other guild')
+        self.voice.disconnect.assert_awaited_once_with(force=True)
+
+    async def test_resume_revalidates_channel_and_permissions(self):
+        await self.bot.on_message(self.msg('재개'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        self.bot.guilds = [self.guild]
+        self.guild.get_channel_or_thread = Mock(return_value=NS(permissions_for=lambda _: NS(view_channel=False)))
+        await self.bot.on_resumed()
+        self.assertIsNone(self.state.worker)
+
+    async def test_speak_permission_revoked_while_playing(self):
+        await self.bot.on_message(self.msg('권한'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        self.guild.get_channel_or_thread = Mock(return_value=self.channel)
+        self.room.permissions_for = lambda _: NS(view_channel=True, connect=True, speak=False)
+        await self.bot.on_guild_channel_update(None, self.room)
+        self.assertIsNone(self.state.worker)
+
+    async def test_deleted_audio_is_not_cached_again(self):
+        await self.bot.on_message(self.msg('지우기'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        speech = self.state.playing
+        key = speech.key
+        self.assertTrue(audio_cache.get(key))
+        await self.bot.on_raw_message_delete(NS(guild_id=11, message_id=10))
+        self.assertIsNone(audio_cache.get(key))
+        self.assertIsNone(speech.key)
+        self.release.set()
+        await asyncio.wait_for(self.state.worker, 1)
+
+    async def test_sensitive_and_shutdown_messages_do_not_reach_edge(self):
+        await self.bot.on_message(self.msg('인증번호 123456'))
+        self.bot.shutting_down = True
+        await self.bot.on_message(self.msg('종료 중'))
+        self.assertIsNone(self.state.worker)
+        self.assertFalse(self.streamed)
+
+    async def test_cancel_100_consecutive_playbacks(self):
+        for mid in range(100):
+            self.started.clear()
+            await self.bot.on_message(self.msg('시작', mid))
+            await asyncio.wait_for(self.started.wait(), 1)
+            await handler.clear_playback(11, self.voice)
+            self.assertIsNone(self.state.worker)
+            self.assertIsNone(self.state.generation)
+            self.assertIsNone(self.state.playing)
+            self.assertFalse(self.state.queue)
+        self.assertEqual(len(self.played), 100)
+
+    async def test_playback_error_notice(self):
+        with patch.object(handler, 'play_audio', AsyncMock(return_value=False)):
+            await self.bot.on_message(self.msg('오류'))
+            await asyncio.wait_for(self.state.worker, 1)
+        self.channel.send.assert_awaited_once()

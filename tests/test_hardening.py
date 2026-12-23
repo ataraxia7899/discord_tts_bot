@@ -31,12 +31,26 @@ class RecoveryTests(unittest.TestCase):
     def test_restore_backup_and_preserve_broken_file(self):
         config = self.load()
         config.set_guild_settings(1, 123)
+        config.set_speed(1, '+25%')
         config.set_guild_settings(1, 456)
         self.path.write_text('{broken')
         restored = self.load()
-        self.assertEqual(restored.get_guild_settings(1)['channel_id'], 123)
-        self.assertEqual(json.loads(self.path.read_bytes()), json.loads(self.backup.read_bytes()))
+        self.assertIsNone(restored.get_guild_settings(1))
+        self.assertEqual(restored.get_speed(1), '+25%')
+        self.assertIsNone(json.loads(self.path.read_bytes())['1']['channel_id'])
+        self.assertEqual(json.loads(self.backup.read_bytes())['1']['channel_id'], 123)
         self.assertEqual(next(self.path.parent.glob('*.corrupt-*')).read_text(), '{broken')
+
+    def test_disabled_channel_stays_off_if_main_file_disappears(self):
+        cfg = self.load()
+        cfg.set_guild_settings(1, 123)
+        cfg.remove_guild_settings(1)
+        self.path.unlink()
+        self.assertIsNone(self.load().get_guild_settings(1))
+        restored = self.load()
+        self.assertIsNone(restored.get_guild_settings(1))
+        restored.set_guild_settings(1, 777)
+        self.assertEqual(self.load().get_guild_settings(1)['channel_id'], 777)
 
     def test_bad_server_does_not_remove_other_servers(self):
         self.path.write_text(json.dumps({'null': {}, 'a': 1, '7': {'channel_id': '777',
