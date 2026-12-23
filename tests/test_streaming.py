@@ -191,3 +191,15 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=success)):
                 await self.engine.stream('복구', lambda _: None)
             self.assertEqual(edge._outage_count, 0)
+
+
+class InputPacingTests(unittest.TestCase):
+    def test_pacing_requires_compatible_ffmpeg(self):
+        from src.tts.streaming import _input_pacing
+        for version in ('6.0', 'git-snapshot', 'unknown'):
+            with patch('imageio_ffmpeg.get_ffmpeg_version', return_value=version):
+                self.assertEqual(_input_pacing(), '')
+        with patch('imageio_ffmpeg.get_ffmpeg_version', side_effect=OSError()):
+            self.assertEqual(_input_pacing(), '')
+        with patch('imageio_ffmpeg.get_ffmpeg_version', return_value='7.0.2-static'):
+            self.assertIn('-readrate_initial_burst', _input_pacing())

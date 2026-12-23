@@ -17,7 +17,6 @@ from src.tts.streaming import Speech
 
 
 class LocalVoice:
-    play = discord.VoiceClient.play
     is_playing = discord.VoiceClient.is_playing
     stop = discord.VoiceClient.stop
     source = discord.VoiceClient.source
@@ -27,7 +26,12 @@ class LocalVoice:
         self.client = SimpleNamespace(loop=asyncio.get_running_loop())
         self.ws = self
         self.times = []
+        self.thread = None
         self.digest = sha256()
+
+    def play(self, source, *, after):
+        discord.VoiceClient.play(self, source, after=after)
+        self.thread = self._player
 
     def is_connected(self):
         return True
@@ -73,6 +77,9 @@ async def measure(seconds, mp3, expected=None):
         ok = await asyncio.wait_for(play_audio(voice, speech), seconds + 15)
     finally:
         await speech.close()
+        if voice.thread:
+            await asyncio.to_thread(voice.thread.join, 3)
+            assert not voice.thread.is_alive()
     times = voice.times
     assert len(times) > 2
     gaps = [(end - start) * 1000 for start, end in zip(times, times[1:])]

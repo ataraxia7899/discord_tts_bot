@@ -7,12 +7,26 @@ from queue import SimpleQueue
 from threading import Lock
 
 import discord
+import imageio_ffmpeg
 
 from .audio_cache import MAX_CLIP_BYTES, audio_cache, cache_key
 from .edge_tts_engine import EdgeTTSEngine
 
 logger = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 512 * 1024
+
+
+def _input_pacing() -> str:
+    # 처음부터 속도를 제한하면 짧은 문장의 첫 패킷이 늦어집니다.
+    # 구버전 FFmpeg나 버전을 확인할 수 없는 배포본은 기존 입력 방식을 유지합니다.
+    try:
+        major = int(imageio_ffmpeg.get_ffmpeg_version().split('.')[0])
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        return ''
+    return '-readrate 1 -readrate_initial_burst 0.65' if major >= 7 else ''
+
+
+INPUT_PACING = _input_pacing()
 
 
 class Speech:
@@ -96,7 +110,7 @@ class CachedOpusAudio(discord.AudioSource):
     def __init__(self, data: bytes):
         self.data = data
         self.offset = 0
-        self.first_packet = None
+        self.first_packet = self.last_packet = None
 
     def is_opus(self) -> bool:
         return True
@@ -104,8 +118,9 @@ class CachedOpusAudio(discord.AudioSource):
     def read(self) -> bytes:
         if self.offset == len(self.data):
             return b''
+        self.last_packet = perf_counter()
         if self.first_packet is None:
-            self.first_packet = perf_counter()
+            self.first_packet = self.last_packet
         start = self.offset + 2
         size = int.from_bytes(self.data[self.offset:start])
         self.offset = start + size
@@ -116,15 +131,15 @@ class CachedOpusAudio(discord.AudioSource):
 
 class StreamingOpusAudio(discord.FFmpegOpusAudio):
     def __init__(self, speech: Speech, executable: str):
-        self.first_packet = None
+        self.first_packet = self.last_packet = None
         self.recording = bytearray() if speech.key else None
         self.finished = False
         self._cleanup_lock = Lock()
         self._chunks = speech.chunks
         super().__init__(
             speech.chunks, pipe=True, executable=executable, bitrate=64,
-            before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
-            options="-threads 1 -compression_level 5 -page_duration 20000 -flush_packets 1",
+            before_options=f"-f mp3 -probesize 1024 -analyzeduration 1 -threads 1 {INPUT_PACING}",
+            options="-threads 1 -compression_level 3 -page_duration 20000 -flush_packets 1",
         )
 
     def _pipe_writer(self, chunks: SimpleQueue[bytes]) -> None:
@@ -170,8 +185,9 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         if not packet:
             self.finished = not self._stopped and self._current_error is None
         else:
+            self.last_packet = perf_counter()
             if self.first_packet is None:
-                self.first_packet = perf_counter()
+                self.first_packet = self.last_packet
             if self.recording is not None:
                 if len(self.recording) + 2 + len(packet) > MAX_CLIP_BYTES:
                     self.recording = None
