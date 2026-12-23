@@ -23,6 +23,7 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("discord.player").setLevel(logging.WARNING)
 
 
 class TTSBot(commands.Bot):
@@ -34,7 +35,7 @@ class TTSBot(commands.Bot):
         intents.message_content = True
         intents.voice_states = True
         
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix="!", intents=intents, max_messages=100)
     
     async def setup_hook(self):
         """슬래시 커맨드 트리를 디스코드 서버에 동기화합니다."""
@@ -74,7 +75,7 @@ def main():
     
     # 봇 실행
     logger.info("Starting bot...")
-    bot.run(config.discord_token)
+    bot.run(config.discord_token, log_handler=None)
 
 
 if __name__ == "__main__":

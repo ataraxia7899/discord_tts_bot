@@ -10,6 +10,8 @@ import logging
 from copy import deepcopy
 from pathlib import Path
 import tempfile
+import errno
+from threading import RLock
 from typing import Dict, Optional, Any
 from dotenv import load_dotenv
 
@@ -26,6 +28,13 @@ class Config:
     봇 설정을 관리하는 Singleton 클래스
     """
     _instance: Optional['Config'] = None
+    _write_lock = RLock()
+    _blocked = False
+    ALLOWED = {
+        'voice': ('ko-KR-SunHiNeural', 'ko-KR-InJoonNeural', 'ko-KR-HyunsuNeural'),
+        'speed': ('-50%', '-25%', '+0%', '+25%', '+50%', '+100%'),
+        'pitch': ('-50Hz', '-25Hz', '+0Hz', '+25Hz', '+50Hz'),
+    }
     
     # 상수 정의
     SETTINGS_FILE = "guild_settings.json"
@@ -65,22 +74,36 @@ class Config:
         
         self._initialized = True
     
-    def _load_settings(self):
-        """JSON 파일에서 길드 설정을 로드합니다."""
-        if os.path.exists(self.SETTINGS_FILE):
-            try:
-                with open(self.SETTINGS_FILE, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    # 문자열 키를 정수로 변환
-                    self.guild_settings = {int(k): v for k, v in data.items()}
-            except Exception as e:
-                logger.error(f"설정 파일 로드 중 오류 발생: {e}")
-                self.guild_settings = {}
-    
-    def _save_settings(self, settings=None):
-        """같은 디렉터리의 임시 파일을 동기화한 후 원본과 교체합니다."""
-        candidate = deepcopy(self.guild_settings if settings is None else settings)
-        destination = Path(self.SETTINGS_FILE).absolute()
+    @staticmethod
+    def _id(value):
+        if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
+            value = int(value)
+        return value if type(value) is int and 0 < value < 2**64 else None
+
+    @classmethod
+    def _parse(cls, raw: bytes) -> dict:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("잘못된 설정 형식")
+        clean = {}
+        for key, entry in data.items():
+            guild_id = cls._id(key)
+            if not guild_id or not isinstance(entry, dict):
+                continue
+            # 이전 버전의 문자열 채널 ID도 읽습니다. 잘못된 채널로는 전송하지 않습니다.
+            settings = {'channel_id': cls._id(entry.get('channel_id'))}
+            for field, choices in cls.ALLOWED.items():
+                if entry.get(field) in choices:
+                    settings[field] = entry[field]
+            if isinstance(entry.get('read_username'), bool):
+                settings['read_username'] = entry['read_username']
+            clean[guild_id] = settings
+        if data and not clean:
+            raise ValueError("유효한 서버가 없습니다.")
+        return clean
+
+    @staticmethod
+    def _atomic_write(destination: Path, data: dict) -> None:
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -88,26 +111,79 @@ class Config:
                 prefix=f'.{destination.name}.', suffix='.tmp', delete=False,
             ) as stream:
                 temporary = Path(stream.name)
-                json.dump(candidate, stream, ensure_ascii=False, indent=2)
+                json.dump(data, stream, ensure_ascii=False, indent=2)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, destination)
-        except (OSError, TypeError, ValueError) as error:
-            logger.exception("설정 파일 저장 실패: 기존 설정을 유지합니다.")
-            raise SettingsSaveError("설정을 저장하지 못했습니다.") from error
         finally:
             if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    logger.exception("임시 설정 파일 삭제 실패")
+                temporary.unlink(missing_ok=True)
+
+    def _load_settings(self):
+        path = Path(self.SETTINGS_FILE)
+        backup = path.with_name(path.name + '.bak')
+        self._blocked = False
+        original = None
+        try:
+            try:
+                original = path.read_bytes()
+                self.guild_settings = self._parse(original)
+                if json.loads(original) == {str(k): v for k, v in self.guild_settings.items()}:
+                    return
+                logger.warning("유효하지 않은 항목을 제외하고 설정을 복구합니다.")
+            except (ValueError, RecursionError, FileNotFoundError):
+                if original is None and not backup.exists():
+                    return
+                self.guild_settings = self._parse(backup.read_bytes())
+                logger.warning("마지막 정상 백업에서 서버 설정을 복구합니다.")
+            if original is not None:
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.corrupt-',
+                                                 delete=False) as archive:
+                    archive.write(original)
+                    archive.flush()
+                    os.fsync(archive.fileno())
+            self._atomic_write(path, self.guild_settings)
+        except (OSError, ValueError, RecursionError):
+            self._blocked = True
+            logger.error("설정을 안전하게 복구하지 못했습니다. 원본 확인 전까지 저장을 차단합니다.")
+
+    def _save_settings(self, candidate):
+        if self._blocked:
+            raise SettingsSaveError("설정 파일을 복구할 수 없습니다. 기존 파일을 확인해주세요.")
+        path = Path(self.SETTINGS_FILE)
+        backup = path.with_name(path.name + '.bak')
+        try:
+            # 실행 도중 외부에서 변경되거나 손상된 파일을 덮어쓰지 않습니다.
+            if path.exists():
+                current = json.loads(path.read_bytes())
+                if current != {str(k): v for k, v in self.guild_settings.items()}:
+                    raise SettingsSaveError("설정 파일이 외부에서 변경됐습니다. 파일을 확인해주세요.")
+                self._atomic_write(backup, self.guild_settings)
+            elif self.guild_settings:
+                raise SettingsSaveError("기존 설정 파일을 찾을 수 없습니다.")
+            self._atomic_write(path, candidate)
+        except (OSError, TypeError, ValueError, RecursionError) as error:
+            logger.error("설정 저장 실패: %s", type(error).__name__)
+            if getattr(error, 'errno', None) in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1)):
+                raise SettingsSaveError("저장 공간이 부족합니다. 기존 설정을 유지합니다.") from error
+            raise SettingsSaveError("설정을 저장하지 못했습니다. 기존 설정을 유지합니다.") from error
         self.guild_settings = candidate
+        if not backup.exists():
+            try:
+                self._atomic_write(backup, candidate)
+            except OSError:
+                logger.warning("설정 저장은 완료했지만 최초 백업을 만들지 못했습니다.")
 
     def _update_guild_settings(self, guild_id: int, **changes) -> None:
-        candidate = deepcopy(self.guild_settings)
-        candidate.setdefault(guild_id, {}).update(changes)
-        self._save_settings(candidate)
-    
+        if not self._id(guild_id) or type(guild_id) is not int:
+            raise SettingsSaveError("서버에서만 설정할 수 있습니다.")
+        if any(k in self.ALLOWED and v not in self.ALLOWED[k] for k, v in changes.items()):
+            raise SettingsSaveError("지원되지 않는 음성 설정입니다.")
+        with self._write_lock:
+            candidate = deepcopy(self.guild_settings)
+            candidate.setdefault(guild_id, {}).update(changes)
+            self._save_settings(candidate)
+
     def set_guild_settings(self, guild_id: int, channel_id: int) -> None:
         """
         길드의 TTS 설정을 저장합니다.
@@ -116,18 +192,25 @@ class Config:
             guild_id: 길드 ID
             channel_id: TTS를 사용할 채널 ID
         """
-        self._update_guild_settings(guild_id, channel_id=channel_id)
+        if not self._id(channel_id):
+            raise SettingsSaveError("채널을 확인할 수 없습니다.")
+        self._update_guild_settings(guild_id, channel_id=int(channel_id))
     
+    def disable_if_channel(self, guild_id: int, channel_id: int) -> None:
+        with self._write_lock:
+            settings = self.get_guild_settings(guild_id)
+            if settings and settings['channel_id'] == channel_id:
+                self.remove_guild_settings(guild_id)
+
     def remove_guild_settings(self, guild_id: int) -> None:
-        """길드의 TTS 설정을 제거합니다."""
+        """활성 채널만 해제하고 음성 환경 설정은 보존합니다."""
         if guild_id in self.guild_settings:
-            candidate = deepcopy(self.guild_settings)
-            del candidate[guild_id]
-            self._save_settings(candidate)
+            self._update_guild_settings(guild_id, channel_id=None)
     
     def get_guild_settings(self, guild_id: int) -> Optional[Dict[str, Any]]:
         """길드의 TTS 설정을 조회합니다."""
-        return self.guild_settings.get(guild_id)
+        settings = self.guild_settings.get(guild_id)
+        return settings if settings and settings.get('channel_id') is not None else None
     
     # 음성 설정
     def set_voice(self, guild_id: int, voice: str) -> None:

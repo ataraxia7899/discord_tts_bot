@@ -1,6 +1,7 @@
 """Edge TTS 수신 작업과 discord.py의 FFmpeg 입력 스레드를 연결합니다."""
 import asyncio
 import logging
+from time import perf_counter
 from queue import SimpleQueue
 from threading import Lock
 
@@ -17,6 +18,11 @@ class Speech:
     """한 메시지의 MP3 조각을 순서대로 전달합니다. 빈 바이트는 EOF입니다."""
 
     def __init__(self, guild_id: int, engine: EdgeTTSEngine, text: str):
+        self.started = perf_counter()
+        self.key = cache_key(guild_id, text, engine.voice, engine.rate, engine.pitch)
+        self.opus = None
+        self.complete = False
+        self.cache_hit = False
         self.ready = asyncio.Event()
         self.chunks: SimpleQueue[bytes] = SimpleQueue()
         self.size = 0
@@ -33,10 +39,15 @@ class Speech:
 
     async def _produce(self, guild_id: int, engine: EdgeTTSEngine, text: str) -> None:
         try:
-            key = cache_key(guild_id, text, engine.voice, engine.rate, engine.pitch)
+            key = self.key
             cached = audio_cache.get(key)
             if cached:
-                self._feed(cached)
+                self.cache_hit = self.complete = True
+                if audio_cache.has_opus(key):
+                    self.opus = cached
+                    self.size = len(cached)
+                else:
+                    self._feed(cached)
                 return
             clip = bytearray()
 
@@ -46,6 +57,7 @@ class Speech:
                     clip.extend(data)
 
             await engine.stream(text, receive)
+            self.complete = True
             if self.size <= MAX_CLIP_BYTES:
                 audio_cache.put(key, clip)
         except Exception as error:
@@ -56,17 +68,49 @@ class Speech:
             self.chunks.put(b'')
             self.ready.set()
 
+    def refresh_opus(self) -> None:
+        # 미리 받은 MP3가 앞 문장의 재생 중 Opus로 교체된 경우도 활용합니다.
+        if self.opus is None and audio_cache.has_opus(self.key):
+            self.opus = audio_cache.get(self.key)
+
     async def close(self) -> None:
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
 
 
+class CachedOpusAudio(discord.AudioSource):
+    """패킷 길이(2바이트)와 Opus 데이터를 차례대로 읽습니다."""
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.offset = 0
+        self.first_packet = None
+
+    def is_opus(self) -> bool:
+        return True
+
+    def read(self) -> bytes:
+        if self.offset == len(self.data):
+            return b''
+        if self.first_packet is None:
+            self.first_packet = perf_counter()
+        start = self.offset + 2
+        size = int.from_bytes(self.data[self.offset:start])
+        self.offset = start + size
+        if not size or self.offset > len(self.data):
+            raise ValueError("잘못된 Opus 캐시")
+        return self.data[start:self.offset]
+
+
 class StreamingOpusAudio(discord.FFmpegOpusAudio):
     def __init__(self, speech: Speech, executable: str):
+        self.first_packet = None
+        self.recording = bytearray() if speech.key else None
+        self.finished = False
         self._cleanup_lock = Lock()
         self._chunks = speech.chunks
         super().__init__(
-            speech.chunks, pipe=True, executable=executable,
+            speech.chunks, pipe=True, executable=executable, bitrate=64,
             before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
             options="-threads 1 -page_duration 20000 -flush_packets 1",
         )
@@ -102,4 +146,15 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         packet = super().read()
         while packet.startswith((b'OpusHead', b'OpusTags')):
             packet = super().read()
+        if not packet:
+            self.finished = not self._stopped and self._current_error is None
+        else:
+            if self.first_packet is None:
+                self.first_packet = perf_counter()
+            if self.recording is not None:
+                if len(self.recording) + 2 + len(packet) > MAX_CLIP_BYTES:
+                    self.recording = None
+                else:
+                    self.recording.extend(len(packet).to_bytes(2))
+                    self.recording.extend(packet)
         return packet

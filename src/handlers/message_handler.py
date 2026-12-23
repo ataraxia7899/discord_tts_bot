@@ -1,41 +1,98 @@
-"""길드별 단일 재생 작업과 크기가 제한된 TTS 대기열."""
+"""길드별 FIFO 대기열과 재생 작업. 동시에 한 문장만 미리 준비합니다."""
 import asyncio
+from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import logging
-from typing import Optional
+import time
 
 import discord
 import imageio_ffmpeg
 
 from src.config import Config
 from src.tts import EdgeTTSEngine
-from src.tts.streaming import Speech, StreamingOpusAudio
-from src.utils.text_preprocessor import preprocess_text
+from src.tts.audio_cache import audio_cache
+from src.tts.metrics import metrics
+from src.tts.streaming import CachedOpusAudio, Speech, StreamingOpusAudio
+from src.utils.message_text import message_text
+from src.utils.text_preprocessor import display_name
+from src.utils.access import connection_issue
 
 logger = logging.getLogger(__name__)
-MAX_MESSAGE_LENGTH = 200
 MAX_QUEUE_SIZE = 20
 FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
 PLAYBACK_TIMEOUT = 60.0
+FFMPEG_SLOT = asyncio.Semaphore(1)
+NAME_INTERVAL = 10.0
+IDLE_TIMEOUT = 300
+
+
+@dataclass
+class Utterance:
+    text: str
+    message_id: int | None = None
+    author_id: int | None = None
+    name: str = ''
+    created: float = field(default_factory=time.monotonic)
 
 
 @dataclass
 class PlaybackState:
-    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(MAX_QUEUE_SIZE))
+    queue: deque[Utterance] = field(default_factory=deque)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    worker: Optional[asyncio.Task] = None
-    generation: Optional[Speech] = None
-    playing: Optional[Speech] = None
+    worker: asyncio.Task | None = None
+    pending: Utterance | None = None
+    generation: Speech | None = None
+    playing: Speech | None = None
+    joining: discord.VoiceChannel | None = None
+    channel_id: int | None = None
+    text_channel: discord.abc.Messageable | None = None
+    last_warning: float = -60
+    last_speaker: int | None = None
+    last_time: float = 0
+    idle_timer: asyncio.TimerHandle | None = None
+
+    def revise(self, matches, text: str | None = None) -> None:
+        """대기 중인 항목만 수정합니다. 기존 순서를 유지하고 이전 합성 결과를 폐기합니다."""
+        if self.pending and matches(self.pending) and self.pending.text != text:
+            if text:
+                self.pending.text = text
+            else:
+                self.pending = None
+            if self.generation:
+                self.generation.task.cancel()
+                self.generation.ready.set()
+                self.generation = None
+        if text:
+            for item in self.queue:
+                if matches(item):
+                    item.text = text
+        else:
+            self.queue = deque(item for item in self.queue if not matches(item))
 
 
 playback_states: dict[int, PlaybackState] = {}
 tts_engines: dict[int, EdgeTTSEngine] = {}
 
 
+def _expire(guild_id: int, state: PlaybackState) -> None:
+    if playback_states.get(guild_id) is not state:
+        return
+    if state.worker or state.lock.locked():
+        state.idle_timer = asyncio.get_running_loop().call_later(IDLE_TIMEOUT, _expire, guild_id, state)
+        return
+    playback_states.pop(guild_id)
+    invalidate_engine_cache(guild_id)
+
+
 def get_playback_state(guild_id: int) -> PlaybackState:
     if guild_id not in playback_states:
         playback_states[guild_id] = PlaybackState()
-    return playback_states[guild_id]
+    state = playback_states[guild_id]
+    if state.idle_timer:
+        state.idle_timer.cancel()
+    state.idle_timer = asyncio.get_running_loop().call_later(IDLE_TIMEOUT, _expire, guild_id, state)
+    return state
 
 
 def invalidate_engine_cache(guild_id: int) -> None:
@@ -52,13 +109,11 @@ def get_tts_engine(guild_id: int, config: Config) -> EdgeTTSEngine:
 
 
 async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> None:
-    """첫 MP3 조각부터 재생하고 취소 시 FFmpeg를 정리합니다."""
     loop = asyncio.get_running_loop()
     finished = loop.create_future()
     source = None
 
     def resolve(error):
-        # 완료 여부 확인과 결과 설정을 모두 이벤트 루프에서 수행합니다.
         if not finished.done():
             if error:
                 finished.set_exception(error)
@@ -71,73 +126,145 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> None:
     try:
         if not voice_client.is_connected():
             return
-        source = StreamingOpusAudio(speech, executable=FFMPEG_EXECUTABLE)
+        if speech.opus is not None:
+            source = CachedOpusAudio(speech.opus)
+        else:
+            source = StreamingOpusAudio(speech, executable=FFMPEG_EXECUTABLE)
         voice_client.play(source, after=after_callback)
         await asyncio.wait_for(finished, timeout=PLAYBACK_TIMEOUT)
-    except Exception:
-        logger.exception("TTS 스트리밍 재생 오류")
+        if (speech.opus is None and speech.complete and source.finished
+                and source.recording):
+            audio_cache.put(speech.key, source.recording, opus=True)
+        metrics.observe(speech, source.first_packet)
+    except Exception as error:
+        logger.error("TTS 재생 실패: %s", type(error).__name__)
+        metrics.observe(speech, None)
     finally:
         if source is not None:
             if voice_client.source is source:
                 voice_client.stop()
-            await asyncio.to_thread(source.cleanup)
+            if speech.opus is None:
+                await asyncio.to_thread(source.cleanup)
 
 
 def start_next_generation(guild_id: int, state: PlaybackState, config: Config) -> None:
     if state.generation is not None:
         return
-    try:
-        text = state.queue.get_nowait()
-    except asyncio.QueueEmpty:
-        return
-    state.queue.task_done()
+    if state.pending is None:
+        if not state.queue:
+            return
+        state.pending = state.queue.popleft()
+    item = state.pending
+    repeat = item.author_id == state.last_speaker and item.created - state.last_time < NAME_INTERVAL
+    text = f"{item.name} 님, {item.text}" if item.name and not repeat else item.text
     state.generation = Speech(guild_id, get_tts_engine(guild_id, config), text)
 
 
-async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient,
+async def _connect(state: PlaybackState):
+    channel = state.joining
+    try:
+        return await channel.connect(reconnect=True, timeout=15)
+    except BaseException:
+        client = channel.guild.voice_client
+        if client and client.channel == channel:
+            await client.disconnect(force=True)
+        raise
+    finally:
+        state.joining = None
+
+
+def _in_channel(client, state: PlaybackState) -> bool:
+    return client.is_connected() and (state.channel_id is None or client.channel.id == state.channel_id)
+
+
+async def _wait_connected(client, state: PlaybackState) -> bool:
+    """일시적인 음성 연결 손실에는 discord.py의 자동 복구를 잠시 기다립니다."""
+    if not client.is_connected():
+        await asyncio.to_thread(client.wait_until_connected, 3.0)
+    return _in_channel(client, state)
+
+
+async def _warn(state: PlaybackState, message: str) -> None:
+    if not state.text_channel or time.monotonic() - state.last_warning < 30:
+        return
+    state.last_warning = time.monotonic()
+    try:
+        await state.text_channel.send(message, delete_after=8)
+    except discord.HTTPException as error:
+        logger.warning("음성 오류 안내 실패: %s", error.status)
+
+
+async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                         config: Config, state: PlaybackState) -> None:
     try:
-        while voice_client.is_connected():
+        if state.joining:
+            start_next_generation(guild_id, state, config)
+            voice_client = await _connect(state)
+        while state.generation or state.pending or state.queue:
+            if not await _wait_connected(voice_client, state):
+                break
             start_next_generation(guild_id, state, config)
             current = state.generation
             if current is None:
                 break
             await current.ready.wait()
-            if not voice_client.is_connected():
-                break
-            state.generation = None
-            if not current.size:
+            if state.generation is not current:
                 continue
-            state.playing = current
-            try:
-                # 수신이 끝나면 같은 문장도 방금 저장한 캐시를 사용할 수 있습니다.
-                def prefetch(_, speech=current):
-                    if state.playing is speech and voice_client.is_connected():
-                        start_next_generation(guild_id, state, config)
+            if not current.size:
+                metrics.observe(current, None)
+                state.generation = state.pending = None
+                await _warn(state, "음성을 생성하지 못했어요. 잠시 후 다시 시도해주세요.")
+                continue
+            if not await _wait_connected(voice_client, state):
+                break
+            if state.generation is not current:
+                continue
+            current.refresh_opus()
+            async with FFMPEG_SLOT if current.opus is None else nullcontext():
+                # 수정·삭제와 강제 이동은 인코더를 기다리는 동안에도 일어날 수 있습니다.
+                if state.generation is not current:
+                    continue
+                if not _in_channel(voice_client, state):
+                    break
+                if state.text_channel:
+                    issue = connection_issue(state.text_channel, voice_client.channel)
+                    if issue:
+                        await _warn(state, issue)
+                        break
+                item = state.pending
+                state.last_speaker = item.author_id if item.name else None
+                state.last_time = item.created
+                state.generation = state.pending = None
+                state.playing = current
+                try:
+                    def prefetch(_, speech=current):
+                        if state.playing is speech and _in_channel(voice_client, state):
+                            start_next_generation(guild_id, state, config)
 
-                current.task.add_done_callback(prefetch)
-                await play_audio(voice_client, current)
-            finally:
-                state.playing = None
-                await current.close()
-    except Exception:
-        logger.exception("TTS 재생 작업 오류: guild_id=%s", guild_id)
+                    current.task.add_done_callback(prefetch)
+                    await play_audio(voice_client, current)
+                finally:
+                    state.playing = None
+                    await current.close()
+    except Exception as error:
+        logger.error("TTS 연결 또는 재생 실패: guild_id=%s, error=%s", guild_id, type(error).__name__)
+        await _warn(state, "음성 채널에 연결하거나 재생하지 못했어요. 채널 권한과 연결을 확인해주세요.")
     finally:
         if state.generation is not None:
             await state.generation.close()
-            state.generation = None
+        state.generation = state.pending = state.joining = None
+        state.queue.clear()
         state.worker = None
 
 
 async def _clear_playback_locked(state: PlaybackState, voice_client) -> int:
-    cleared = state.queue.qsize() + int(state.generation is not None)
-    while not state.queue.empty():
-        state.queue.get_nowait()
-        state.queue.task_done()
+    cleared = len(state.queue) + int(state.pending is not None)
+    state.queue.clear()
     if state.worker is not None:
         state.worker.cancel()
         await asyncio.gather(state.worker, return_exceptions=True)
         state.worker = None
+    state.joining = state.last_speaker = None
     if voice_client and (voice_client.is_playing() or voice_client.is_paused()):
         voice_client.stop()
     return cleared
@@ -145,7 +272,6 @@ async def _clear_playback_locked(state: PlaybackState, voice_client) -> int:
 
 async def clear_playback(guild_id: int, voice_client=None) -> int:
     state = get_playback_state(guild_id)
-    # 정리 완료 전 새 메시지가 이전 작업에 합류하지 못하게 합니다.
     async with state.lock:
         return await _clear_playback_locked(state, voice_client)
 
@@ -154,16 +280,16 @@ async def disconnect_playback(guild_id: int, voice_client) -> None:
     state = get_playback_state(guild_id)
     async with state.lock:
         await _clear_playback_locked(state, voice_client)
-        await voice_client.disconnect()
+        if voice_client.is_connected():
+            await voice_client.disconnect()
 
 
-def enqueue_tts(guild_id: int, text: str, voice_client, config: Config,
+def enqueue_tts(guild_id: int, text: Utterance | str, voice_client, config: Config,
                 state: PlaybackState) -> bool:
-    """호출자는 state.lock을 보유해야 합니다. 작업 등록 전에는 yield하지 않습니다."""
-    try:
-        state.queue.put_nowait(text)
-    except asyncio.QueueFull:
+    """호출자는 state.lock을 보유합니다. 새 항목으로 기존 메시지를 덮어쓰지 않습니다."""
+    if len(state.queue) >= MAX_QUEUE_SIZE:
         return False
+    state.queue.append(Utterance(text) if isinstance(text, str) else text)
     if state.worker is None or state.worker.done():
         state.worker = asyncio.create_task(play_tts_loop(guild_id, voice_client, config, state))
     elif state.playing is not None and state.playing.task.done():
@@ -173,6 +299,21 @@ def enqueue_tts(guild_id: int, text: str, voice_client, config: Config,
 
 def register_message_handler(bot) -> None:
     config = Config()
+    notices = {}
+
+    async def notify(message, reason, description):
+        key = (message.guild.id, message.channel.id, reason, description)
+        now = time.monotonic()
+        if now - notices.get(key, -60) < 15:
+            return
+        if len(notices) >= 256:
+            notices.pop(next(iter(notices)))
+        notices[key] = now
+        embed = discord.Embed(title=reason, description=description, color=discord.Color.orange())
+        try:
+            await message.channel.send(embed=embed, delete_after=5)
+        except discord.HTTPException as error:
+            logger.warning("TTS 안내 전송 실패: %s", error.status)
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
@@ -182,49 +323,93 @@ def register_message_handler(bot) -> None:
         settings = config.get_guild_settings(guild_id)
         if not settings or message.channel.id != settings['channel_id']:
             return
-        if not message.author.voice:
-            embed = discord.Embed(
-                title="🎤 음성 채널 필요",
-                description="TTS를 사용하려면 음성 채널에 먼저 접속해주세요.",
-                color=discord.Color.orange(),
-            )
-            await message.channel.send(embed=embed, delete_after=5)
+        channel = getattr(getattr(message.author, 'voice', None), 'channel', None)
+        if not channel:
+            await notify(message, "🎤 음성 채널 필요", "먼저 음성 채널에 접속해주세요.")
             return
-        text = message.content[:MAX_MESSAGE_LENGTH]
-        if config.get_read_username(guild_id):
-            text = f"{message.author.display_name} 님, {text}"
-        text = preprocess_text(text)
+        issue = connection_issue(message.channel, channel)
+        if issue:
+            await notify(message, "음성 재생 대기", issue)
+            return
+        read_names = config.get_read_username(guild_id)
+        text = message_text(message, read_names)
         if not text:
             return
-        user_voice_channel = message.author.voice.channel
+        name = display_name(message.author.display_name) if read_names else ''
+        item = Utterance(text, message.id, message.author.id, name)
         state = get_playback_state(guild_id)
         async with state.lock:
-            # /setup 비활성화나 채널 변경이 대기 중 일어난 경우 다시 확인합니다.
             settings = config.get_guild_settings(guild_id)
             if not settings or message.channel.id != settings['channel_id']:
                 return
-            voice_client = message.guild.voice_client
-            if voice_client and not voice_client.is_connected():
-                await _clear_playback_locked(state, voice_client)
-                await voice_client.disconnect(force=True)
-                voice_client = None
-            if not voice_client:
-                try:
-                    voice_client = await user_voice_channel.connect(reconnect=True)
-                except Exception:
-                    logger.exception("음성 채널 접속 오류")
-                    return
-            elif voice_client.channel != user_voice_channel:
-                embed = discord.Embed(
-                    title="🚫 다른 채널 사용 중",
-                    description=f"봇이 이미 **{voice_client.channel.name}** 채널에 있습니다.",
-                    color=discord.Color.red(),
-                )
-                await message.channel.send(embed=embed, delete_after=5)
+            if getattr(message.author.voice, 'channel', None) != channel:
                 return
-            accepted = enqueue_tts(guild_id, text, voice_client, config, state)
-        if not accepted:
-            await message.channel.send(
-                f"TTS 대기열이 가득 찼습니다. (최대 {MAX_QUEUE_SIZE}개) 잠시 후 다시 보내주세요.",
-                delete_after=5,
-            )
+            client = message.guild.voice_client
+            if client and not state.worker and not client.is_connected():
+                await _clear_playback_locked(state, client)
+                await client.disconnect(force=True)
+                client = None
+            occupied = state.joining or (client and client.channel)
+            if occupied and occupied != channel:
+                notice = ("🚫 다른 채널 사용 중", "이미 다른 음성 채널에 접속 중입니다.")
+            else:
+                if not client and not state.joining:
+                    # 강제 퇴장 이벤트보다 새 메시지가 먼저 들어올 수 있습니다.
+                    if state.worker:
+                        await _clear_playback_locked(state, None)
+                    state.joining = channel
+                state.channel_id = channel.id
+                state.text_channel = message.channel
+                if enqueue_tts(guild_id, item, client, config, state):
+                    return
+                notice = ("TTS 대기열 가득 참", f"최대 {MAX_QUEUE_SIZE}개입니다. 잠시 후 다시 보내주세요.")
+        await notify(message, *notice)
+
+    async def revise(guild_id, message_ids, message=None):
+        state = playback_states.get(guild_id)
+        if state is None:
+            return
+        async with state.lock:
+            if message is not None:
+                settings = config.get_guild_settings(guild_id)
+                if not settings or message.channel.id != settings['channel_id']:
+                    return
+                text = message_text(message, config.get_read_username(guild_id))
+            else:
+                text = None
+            state.revise(lambda item: item.message_id in message_ids, text)
+
+    async def check_audience(guild):
+        state = playback_states.get(guild.id)
+        if not state or not state.text_channel:
+            return
+        async with state.lock:
+            client = guild.voice_client
+            if client and connection_issue(state.text_channel, client.channel):
+                await _clear_playback_locked(state, client)
+
+    @bot.event
+    async def on_guild_channel_update(before, after):
+        await check_audience(after.guild)
+
+    @bot.event
+    async def on_guild_role_update(before, after):
+        await check_audience(after.guild)
+
+    @bot.event
+    async def on_member_update(before, after):
+        if before.roles != after.roles:
+            await check_audience(after.guild)
+
+    @bot.event
+    async def on_raw_message_edit(payload):
+        if 'content' in payload.data or 'attachments' in payload.data:
+            await revise(payload.guild_id, {payload.message_id}, payload.message)
+
+    @bot.event
+    async def on_raw_message_delete(payload):
+        await revise(payload.guild_id, {payload.message_id})
+
+    @bot.event
+    async def on_raw_bulk_message_delete(payload):
+        await revise(payload.guild_id, payload.message_ids)

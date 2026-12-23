@@ -230,7 +230,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             for index in range(handler.MAX_QUEUE_SIZE):
                 self.assertTrue(handler.enqueue_tts(1, str(index), self.voice, self.config, self.state))
             self.assertFalse(handler.enqueue_tts(1, 'overflow', self.voice, self.config, self.state))
-        self.assertEqual(self.state.queue.qsize(), handler.MAX_QUEUE_SIZE)
+        self.assertEqual(len(self.state.queue), handler.MAX_QUEUE_SIZE)
 
     async def test_failed_generation_never_starts_ffmpeg_and_next_message_can_play(self):
         async def generation(text, receive):
@@ -336,7 +336,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_playback_stops_source_and_cleans_audio(self):
         source = Mock()
         with patch.object(handler, 'StreamingOpusAudio', return_value=source):
-            task = asyncio.create_task(handler.play_audio(self.voice, Mock()))
+            task = asyncio.create_task(handler.play_audio(self.voice, Mock(opus=None, cache_hit=False)))
             await original_sleep(0)
             self.assertIs(self.voice.source, source)
             task.cancel()
@@ -409,7 +409,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.object(handler, 'StreamingOpusAudio', return_value=source), \
                  patch.object(handler, 'PLAYBACK_TIMEOUT', 0.001):
-                await handler.play_audio(self.voice, Mock())
+                await handler.play_audio(self.voice, Mock(opus=None, cache_hit=False))
                 await original_sleep(0)
             self.assertEqual(errors, [])
             source.cleanup.assert_called_once()
@@ -440,7 +440,7 @@ class SettingsTests(unittest.TestCase):
 
         with patch('src.config.json.dump', fail):
             with self.assertRaises(SettingsSaveError):
-                self.config.set_voice(1, 'new voice')
+                self.config.set_voice(1, 'ko-KR-InJoonNeural')
         self.assert_preserved()
 
     def test_replace_failure_preserves_file_and_memory(self):
@@ -456,10 +456,11 @@ class SettingsTests(unittest.TestCase):
         self.assert_preserved()
 
     def test_success_updates_file_and_memory(self):
-        self.config.set_voice(1, 'new voice')
-        self.assertEqual(json.loads(self.path.read_text())['1']['voice'], 'new voice')
-        self.assertEqual(self.config.get_voice(1), 'new voice')
-        self.assertEqual(list(Path(self.directory.name).iterdir()), [self.path])
+        self.config.set_voice(1, 'ko-KR-InJoonNeural')
+        self.assertEqual(json.loads(self.path.read_text())['1']['voice'], 'ko-KR-InJoonNeural')
+        self.assertEqual(self.config.get_voice(1), 'ko-KR-InJoonNeural')
+        backup = self.path.with_name('settings.json.bak')
+        self.assertEqual(json.loads(backup.read_text()), json.loads(self.original))
 
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
@@ -472,6 +473,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
     def interaction(self):
         return NS(guild_id=1, guild=NS(voice_client=FakeVoiceClient(), name='guild'),
+                  user=NS(guild_permissions=NS(manage_guild=True)),
                   response=NS(defer=AsyncMock(), send_message=AsyncMock(), is_done=lambda: False),
                   followup=NS(send=AsyncMock()))
 

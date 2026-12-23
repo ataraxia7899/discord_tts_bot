@@ -118,3 +118,51 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.collect(), b'ok')
             self.assertEqual(await self.collect(), b'oktail')
             self.assertEqual(factory.call_count, 4)
+
+    async def test_other_guild_can_generate_during_connection_backoff(self):
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def sleep(delay):
+            waiting.set()
+            await release.wait()
+
+        async def success():
+            yield {'type': 'audio', 'data': b'ok'}
+
+        with patch.object(edge.asyncio, 'sleep', sleep), patch.object(
+            edge.edge_tts, 'Communicate',
+            side_effect=[aiohttp.ClientConnectionError(), NS(stream=success), NS(stream=success)]
+        ):
+            first = Speech(1, self.engine, 'first')
+            await asyncio.wait_for(waiting.wait(), 1)
+            other = Speech(2, self.engine, 'other')
+            try:
+                await asyncio.wait_for(other.task, 1)
+                self.assertTrue(other.complete)
+            finally:
+                release.set()
+                await asyncio.wait_for(first.task, 1)
+            self.assertTrue(first.complete)
+
+    async def test_corrupt_packet_restarts_generation(self):
+        key = cache.cache_key(1, '안녕', self.engine.voice, self.engine.rate, self.engine.pitch)
+        store = cache.audio_cache
+        store.put(key, b'stale', opus=True)
+        store._file.seek(0)
+        store._file.write(b'wrong')
+        async def stream():
+            yield {'type': 'audio', 'data': b'fresh'}
+        with patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=stream)):
+            self.assertEqual(await self.collect(), b'fresh')
+        self.assertFalse(store.has_opus(key))
+
+    async def test_stream_idle_timeout_and_outage_cooldown(self):
+        async def stream():
+            await asyncio.Event().wait()
+            yield {}
+        with patch.object(edge, 'AUDIO_IDLE_TIMEOUT', 0.01), patch.object(edge, 'MAX_RETRIES', 0), \
+             patch.object(edge.edge_tts, 'Communicate', return_value=NS(stream=stream)):
+            with self.assertRaises(TimeoutError):
+                await self.engine.stream('테스트', lambda _: None)
+        self.assertGreater(edge._cooldown_until, asyncio.get_running_loop().time())

@@ -21,6 +21,8 @@ MAX_RETRIES = 3
 BASE_RETRY_DELAY = 2.0
 MAX_RETRY_DELAY = 30.0
 REQUEST_TIMEOUT = 60.0
+AUDIO_IDLE_TIMEOUT = 12.0
+OUTAGE_COOLDOWN = 15.0
 
 
 def retry_after_seconds(value: str | None) -> float:
@@ -66,10 +68,11 @@ class EdgeTTSEngine(TTSEngine):
     async def _request(self, text: str, target: Path | Callable[[bytes], None]) -> None:
         global _cooldown_until
         started = False
-        # 모든 길드의 요청을 직렬화합니다. 백오프 중에도 슬롯을 유지합니다.
-        async with _generation_semaphore:
-            for attempt in range(MAX_RETRIES + 1):
-                remaining = _cooldown_until - asyncio.get_running_loop().time()
+        # 429와 최종 실패에는 공통 대기시간을 둡니다. 개별 연결 재시도는 슬롯 밖에서 기다립니다.
+        for attempt in range(MAX_RETRIES + 1):
+            async with _generation_semaphore:
+                loop = asyncio.get_running_loop()
+                remaining = _cooldown_until - loop.time()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
                 try:
@@ -83,10 +86,12 @@ class EdgeTTSEngine(TTSEngine):
                             if not target.is_file() or not target.stat().st_size:
                                 raise NoAudioReceived("TTS returned no audio data")
                         else:
-                            async for chunk in communicate.stream():
-                                if chunk["type"] == "audio" and chunk["data"]:
-                                    target(chunk["data"])
-                                    started = True
+                            async with asyncio.timeout(AUDIO_IDLE_TIMEOUT) as idle:
+                                async for chunk in communicate.stream():
+                                    if chunk["type"] == "audio" and chunk["data"]:
+                                        target(chunk["data"])
+                                        started = True
+                                        idle.reschedule(loop.time() + AUDIO_IDLE_TIMEOUT)
                             if not started:
                                 raise NoAudioReceived("TTS returned no audio data")
                     return
@@ -109,11 +114,13 @@ class EdgeTTSEngine(TTSEngine):
                             _cooldown_until, asyncio.get_running_loop().time() + delay
                         )
                     # 전달한 음성을 처음부터 다시 재생하지 않습니다.
+                    if not started and attempt == MAX_RETRIES and status != 429:
+                        _cooldown_until = max(_cooldown_until, loop.time() + OUTAGE_COOLDOWN)
                     if started or attempt == MAX_RETRIES:
                         raise
                     logger.warning(
                         "TTS 요청 실패 (%s, status=%s). %.1f초 후 재시도 %s/%s",
                         type(error).__name__, status, delay, attempt + 1, MAX_RETRIES,
                     )
-                    if status != 429:
-                        await asyncio.sleep(delay)
+            if status != 429:
+                await asyncio.sleep(delay)

@@ -1,34 +1,18 @@
-# 멀티스테이지 빌드로 이미지 크기 최적화
 FROM python:3.12-slim AS builder
-
-WORKDIR /app
-
-# 의존성 파일 복사 및 설치
+WORKDIR /build
 COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN --mount=type=secret,id=ca_bundle,target=/tmp/ca.pem \
+    if [ -f /tmp/ca.pem ]; then export PIP_CERT=/tmp/ca.pem; fi && \
+    python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
-
-# 실행 이미지
 FROM python:3.12-slim
-
-# FFmpeg 설치
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
-
+ENV PATH="/opt/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY --from=builder /opt/venv /opt/venv
+RUN useradd -m appuser && mkdir -p /app/data && chown appuser:appuser /app /app/data
 WORKDIR /app
-
-# 빌더에서 설치된 패키지 복사
-COPY --from=builder /root/.local /root/.local
-ENV PATH=/root/.local/bin:$PATH
-
-# 애플리케이션 코드 복사
-COPY . .
-
-# 비루트 사용자로 실행 (보안)
-RUN useradd -m appuser && chown -R appuser:appuser /app
+COPY --chown=appuser:appuser bot.py .
+COPY --chown=appuser:appuser src/ src/
 USER appuser
-
-# 실행 명령
+# imageio-ffmpeg가 제공하는 실행 파일과 런타임 의존성을 실제 실행 계정으로 검사합니다.
+RUN python -c "import bot, subprocess, imageio_ffmpeg; subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-version'], check=True)"
 CMD ["python", "bot.py"]
