@@ -33,7 +33,16 @@ KOREAN_CLOCK = re.compile(
     r'(?<![\d.,])(?:(오전|오후)\s*)?([01]?\d|2[0-3])\s*시(?!간)(?:\s*([0-5]?\d)\s*분)?')
 COUNTERS = '명|개|판|번|마리|잔|살|시간'
 RANGE = re.compile(r'(?<![\d.,])(\d{1,9})\s*[~∼–-]\s*(\d{1,9})\s*('
-                   + COUNTERS + r'|분|초|시|일|%|도|만원|원|킬|렙|핑)')
+                   + COUNTERS + r'|시|킬|렙|핑)')
+RANGE_SEPARATOR = r'\s*[~∼–-]\s*'
+AMOUNT = r'(?:\d{1,3}(?:,\d{3}){1,3}|\d{1,9})(?:\.\d{1,4})?'
+MONEY_RANGE = re.compile(
+    rf'(?<![\d.,])({AMOUNT})\s*([천만]?)\s*(원?){RANGE_SEPARATOR}({AMOUNT})\s*([천만]?)\s*원')
+TIME_PART = r'(?:[01]?\d|2[0-3])(?::[0-5]\d|\s*시(?!간)(?:\s*[0-5]?\d\s*분)?)'
+TIME_RANGE = re.compile(rf'(?<![\d:])({TIME_PART}){RANGE_SEPARATOR}({TIME_PART})(?![\d:])')
+UNIT_RANGE = re.compile(
+    rf'(?<![\d.,:])(-?{AMOUNT})\s*(분|초|일|도|%|km|kg|ms|cm|gb|mb)?{RANGE_SEPARATOR}'
+    rf'(-?{AMOUNT})\s*(분|초|일|도|%|km|kg|ms|cm|gb|mb)(?![a-z])', re.I | re.ASCII)
 SCORE_SUFFIX = re.compile(r'\s*(?:승|패|이겼|졌|동점|스코어|역전|(?:으로|로)\s*(?:승|패|이겼|졌|이김|짐|끝|역전))')
 TIMESTAMP = re.compile(r'<t:(-?\d{1,13})(?::([tTdDfFR]))?>')
 
@@ -109,7 +118,15 @@ def count(raw: str, unit: str) -> str:
 def time_or_score(match: re.Match) -> str:
     hint, left, right = match.groups()
     a, b = int(left), int(right)
-    valid_time = a < 24 and b < 60 and len(right) == 2 and len(left) <= 2
+    suffix = match.string[match.end():]
+    if not hint and len(right) == 2 and b < 60 and re.match(r'\s*(?:남았|남음|남은|경과|소요)', suffix):
+        parts = [f'{number(str(a))} 분'] if a else []
+        if b or not a:
+            parts.append(f'{number(str(b))} 초')
+        return ' '.join(parts)
+    explicit = hint in ('오전', '오후') or re.match(r'\s*(?:에|부터|까지|쯤)', suffix)
+    valid_time = (a < 24 and b < 60 and len(left) <= 2
+                  and (len(right) == 2 or (len(right) == 1 and explicit)))
     if hint in ('오전', '오후') or (valid_time and not hint and not
             SCORE_SUFFIX.match(match.string, match.end())):
         if not valid_time:
@@ -136,10 +153,24 @@ def spoken_range(match: re.Match) -> str:
         return count(a, unit) + '에서 ' + count(b, unit)
     if unit == '시' and int(a) < 24 and int(b) < 24:
         return clock(int(a), 0) + '에서 ' + clock(int(b), 0)
-    if unit == '%':
-        return number(a) + '에서 ' + number(b) + ' 퍼센트'
     label = UNITS.get(unit, unit)
     return number(a) + ' ' + label + '에서 ' + number(b) + ' ' + label
+
+
+def money_range(match: re.Match) -> str:
+    a, scale_a, won, b, scale_b = match.groups()
+    if not scale_a and not won:
+        scale_a = scale_b
+    return f'{a}{scale_a}원에서 {b}{scale_b}원'
+
+
+def unit_range(match: re.Match) -> str:
+    a, first, b, second = match.groups()
+    if second == '%' and not first and a.isdigit() and b.isdigit():
+        return number(a) + '에서 ' + number(b) + ' 퍼센트'
+    if second == '일' and first in (None, '일'):
+        return f'{a}일부터 {b}일까지'
+    return f'{a}{first or second}에서 {b}{second}'
 
 
 def money(match: re.Match) -> str:
@@ -159,7 +190,17 @@ def pronounce(text: str) -> str:
     text = re.sub(r'(?<!\d)(\d{4})[-/.](1[0-2]|0?[1-9])[-/.](3[01]|[12]\d|0?[1-9])(?!\d)',
                   lambda m: f'{m[1]}년 {int(m[2])}월 {int(m[3])}일', text)
     text = re.sub(r'(?<=\d)\s*(?:°[cC]|℃)', '도', text)
+    text = re.sub(r'(?<![\da-z])(\d{3,4})\s*[x×]\s*(\d{3,4})(?![\da-z])',
+                  lambda m: number(m[1]) + ' 곱하기 ' + number(m[2]), text, flags=re.I | re.ASCII)
+    text = re.sub(r'(?<![\d.,])(\d{1,3})\s*번\s*방', lambda m: number(m[1]) + ' 번 방', text)
+    text = TIME_RANGE.sub(r'\1부터 \2까지', text)
+    text = MONEY_RANGE.sub(money_range, text)
+    text = UNIT_RANGE.sub(unit_range, text)
     text = RANGE.sub(spoken_range, text)
+    text = re.sub(r'(?<![\d.,])(\d{1,8})\s*만\s*(\d)\s*천\s*원',
+                  lambda m: number(str(int(m[1]) * 10000)) + ' ' + number(m[2] + '000') + ' 원', text)
+    text = re.sub(r'(?<![\d.,])(\d{1,8})(?:\.(\d{1,3}))?\s*천\s*원',
+                  lambda m: number(str(int(m[1] + (m[2] or '').ljust(3, '0')))) + ' 원', text)
     text = re.sub(r'(?<![\d.,])(\d{1,8}|\d{1,3}(?:,\d{3}){1,2})(?:\.(\d{1,4}))?\s*만\s*원', money, text)
     text = re.sub(r'(?<!\d)(\d{1,4})(?=억|천만\s*원)', lambda m: number(m[1]), text)
     text = re.sub(r'천만\s*원', '천만 원', text)

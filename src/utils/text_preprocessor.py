@@ -321,7 +321,7 @@ def remove_code_blocks(text: str) -> str:
 def remove_markdown(text: str) -> str:
     """마크다운 장식 문자를 제거합니다."""
     # 마크다운을 지울 때 범위와 양쪽 숫자를 붙이지 않습니다.
-    text = re.sub(r'(?<=\d)(\s*)~(?=\s*\d)', r'\1∼', text)
+    text = re.sub(r'(?<=[\d천만원시일분초도%a-zA-Z℃])(\s*)~(?=\s*-?\d)', r'\1∼', text)
     text = re.sub(r'(?<=\d)[*_~\\]+(?=\d)', ' ', text)
     return MARKDOWN_PATTERN.sub('', text)
 
@@ -341,7 +341,7 @@ def preprocess_text(text: str) -> Optional[str]:
         return None
     text = remove_code_blocks(process_spoiler(text))
     text = re.sub(r'(?m)^[ \t]*(?:#{1,6}|>{1,3}|[-+*])\s+', '', text)
-    text = re.sub(r'\[([^\]\n]+)\]\(https?://[^\s)]+\)', r'\1', text)
+    text = re.sub(r'\[([^\]\n]+)\]\(https?://(?:[^\s()]|\([^\s()]*\))+\)', r'\1', text)
     text = re.sub(r'<(https?://[^\s<>]+)>', r' \1 ', text)
     text = re.sub('[🏻-🏿\u20e3]', '', text)
     text = EMOJI_RUN.sub(lambda m: ' ' + EMOJI_WORDS[m[1]] + ' ', text)
