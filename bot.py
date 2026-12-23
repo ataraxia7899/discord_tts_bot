@@ -12,6 +12,7 @@ import discord
 import logging
 from discord.ext import commands
 from src.config import Config
+from src.tts.audio_cache import audio_cache
 from src.commands import register_commands
 from src.handlers import register_message_handler, register_voice_handler
 from src.handlers.message_handler import clear_playback, playback_states
@@ -54,6 +55,7 @@ class TTSBot(commands.Bot):
                 guild = self.get_guild(guild_id)
                 await clear_playback(guild_id, guild.voice_client if guild else None)
         finally:
+            audio_cache.close()
             await super().close()
 
 
