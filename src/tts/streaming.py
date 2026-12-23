@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import subprocess
-from time import perf_counter
+from time import perf_counter, sleep
 from queue import SimpleQueue
 from threading import Event, Lock
 
@@ -19,6 +19,31 @@ MAX_AUDIO_BYTES = 512 * 1024
 MP3_BYTES_PER_SECOND = 48000 // 8
 INITIAL_BYTES = 4096  # 약 0.68초
 BATCH_BYTES = MP3_BYTES_PER_SECOND // 4
+
+
+class PacketClock:
+    """재생 스레드에서 지연된 패킷을 따라잡으려고 몰아서 보내지 않도록 합니다."""
+
+    def __init__(self):
+        self.due = self.previous = None
+        self.late = 0
+        self.max_gap = 0.0
+
+    def tick(self) -> float:
+        now = perf_counter()
+        due = self.due
+        if due is not None:
+            if now < due:
+                sleep(due - now)
+                now = perf_counter()
+            gap = now - self.previous
+            self.max_gap = max(self.max_gap, gap)
+            if gap > 0.060:
+                self.late += 1
+        self.previous = now
+        # 작은 스케줄링 오차는 누적하지 않고, 큰 지연 뒤에는 기준 시각을 옮깁니다.
+        self.due = max(now + 0.018, due + 0.020) if due is not None else now + 0.020
+        return now
 
 
 class Speech:
@@ -38,6 +63,9 @@ class Speech:
         self.ready = asyncio.Event()
         self.chunks: SimpleQueue[bytes] = SimpleQueue()
         self.size = 0
+        self._buffer_timer = None
+        self._shortfall = 0.0
+        self._buffer = getattr(engine, 'startup_buffer', 0.0)
         self.task = asyncio.create_task(self._produce(guild_id, engine, text))
 
     def _feed(self, data: bytes) -> None:
@@ -45,11 +73,20 @@ class Speech:
             return
         if self.size + len(data) > MAX_AUDIO_BYTES:
             raise ValueError("TTS 음성 크기 제한 초과")
-        if self.size == 0 and not self.cache_hit:
-            self.first_audio = perf_counter()
+        if not self.cache_hit:
+            now = perf_counter()
+            if self.first_audio is None:
+                self.first_audio = now
+                if self._buffer:
+                    self._buffer_timer = asyncio.get_running_loop().call_later(self._buffer, self.ready.set)
+            elif self.size >= 2048:
+                # 수신한 MP3 중 디코더가 먼저 읽어 두는 약 0.2초를 제외합니다.
+                available = self.size / MP3_BYTES_PER_SECOND - 0.2
+                self._shortfall = max(self._shortfall, now - self.first_audio - available)
         self.size += len(data)
         self.chunks.put(data)
-        self.ready.set()
+        if not self._buffer_timer or self.size >= INITIAL_BYTES + self._buffer * MP3_BYTES_PER_SECOND:
+            self.ready.set()
 
     async def _produce(self, guild_id: int, engine: EdgeTTSEngine, text: str) -> None:
         try:
@@ -72,6 +109,9 @@ class Speech:
 
             await engine.stream(text, receive)
             self.complete = True
+            # 평소에는 즉시 시작합니다. 이전 수신이 재생보다 느렸을 때만 잠시 모읍니다.
+            if hasattr(engine, 'startup_buffer'):
+                engine.startup_buffer = min(0.6, self._shortfall + 0.04) if self._shortfall > 0.06 else 0.0
             if self.size <= MAX_CLIP_BYTES:
                 audio_cache.put(self.key, clip, guild_id=guild_id, message_id=self.message_id)
         except Exception as error:
@@ -79,6 +119,8 @@ class Speech:
             logger.error("TTS 수신 실패: guild_id=%s, error=%s, status=%s",
                          guild_id, type(error).__name__, getattr(error, "status", None))
         finally:
+            if self._buffer_timer:
+                self._buffer_timer.cancel()
             self.chunks.put(b'')
             self.ready.set()
 
@@ -102,6 +144,7 @@ class CachedOpusAudio(discord.AudioSource):
     def __init__(self, data: bytes):
         self.data = data
         self.offset = 0
+        self.clock = None
         self.first_packet = self.last_packet = None
 
     def is_opus(self) -> bool:
@@ -110,7 +153,7 @@ class CachedOpusAudio(discord.AudioSource):
     def read(self) -> bytes:
         if self.offset == len(self.data):
             return b''
-        self.last_packet = perf_counter()
+        self.last_packet = self.clock.tick() if self.clock else perf_counter()
         if self.first_packet is None:
             self.first_packet = self.last_packet
         start = self.offset + 2
@@ -123,6 +166,7 @@ class CachedOpusAudio(discord.AudioSource):
 
 class StreamingOpusAudio(discord.FFmpegOpusAudio):
     def __init__(self, speech: Speech, executable: str):
+        self.clock = None
         self.first_packet = self.last_packet = None
         self.recording = bytearray() if speech.key else None
         self.finished = False
@@ -198,7 +242,7 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         if not packet:
             self.finished = not self._stopped and self._current_error is None
         else:
-            self.last_packet = perf_counter()
+            self.last_packet = self.clock.tick() if self.clock else perf_counter()
             if self.first_packet is None:
                 self.first_packet = self.last_packet
             if self.recording is not None:

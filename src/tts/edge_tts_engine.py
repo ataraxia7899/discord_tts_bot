@@ -49,6 +49,7 @@ class EdgeTTSEngine(TTSEngine):
         self.voice = voice
         self.rate = rate
         self.pitch = pitch
+        self.startup_buffer = 0.0
 
     async def generate(self, text: str, filename: str) -> None:
         """완성된 음성만 반환합니다. 실패·취소 시 부분 파일을 삭제합니다."""

@@ -172,6 +172,8 @@ class Config:
                 current = json.loads(path.read_bytes())
                 if current != {str(k): v for k, v in self.guild_settings.items()}:
                     raise SettingsSaveError("설정 파일이 외부에서 변경됐습니다. 파일을 확인해주세요.")
+                if candidate == self.guild_settings and backup.exists():
+                    return
                 self._atomic_write(backup, self.guild_settings)
             elif self.guild_settings:
                 raise SettingsSaveError("기존 설정 파일을 찾을 수 없습니다.")

@@ -5,6 +5,7 @@ from math import ceil
 from pathlib import Path
 import resource
 import subprocess
+import sys
 from time import perf_counter, process_time
 from types import SimpleNamespace
 
@@ -59,18 +60,25 @@ def child_cpu():
     return usage.ru_utime + usage.ru_stime
 
 
-async def measure(seconds, mp3, expected=None):
+async def measure(seconds, mp3, expected=None, *, delay=None, initial=3072, engine=None):
     async def stream(text, receive):
+        if delay is not None:
+            receive(mp3[:initial])
+            await asyncio.sleep(delay)
+            receive(mp3[initial:])
+            return
         # 첫 조각 이후에도 수신 중인 상태에서 재생하도록 입력을 나눕니다.
         for offset in range(0, len(mp3), 3072):
             if offset:
                 await asyncio.sleep(0.04)
             receive(mp3[offset:offset + 3072])
 
-    engine = SimpleNamespace(stream=stream, rate='0', pitch='0', voice='test')
+    engine = engine or SimpleNamespace(rate='0', pitch='0', voice='test')
+    engine.stream = stream
     voice = LocalVoice()
     cpu, python = child_cpu(), process_time()
-    speech = Speech(1, engine, f'속도 시험 {seconds}')
+    label = f'속도 시험 {seconds}' if delay is None else f'수신 시험 {delay} {initial} {engine.startup_buffer}'
+    speech = Speech(1, engine, label)
     try:
         await asyncio.wait_for(speech.ready.wait(), 5)
         assert (speech.opus is not None) == (expected is not None)
@@ -85,9 +93,12 @@ async def measure(seconds, mp3, expected=None):
     gaps = [(end - start) * 1000 for start, end in zip(times, times[1:])]
     p95 = sorted(gaps)[ceil(len(gaps) * 0.95) - 1]
     elapsed = times[-1] - times[0]
+    bursts = sum(x < 5 for x in gaps)
+    if delay is not None:
+        print(f'jitter delay_ms={delay * 1000:.0f} initial={initial} buffer_ms={speech._buffer * 1000:.0f}', end=' ')
     print(f'paced seconds={seconds} cached={expected is not None} ok={ok} packets={len(times)} '
           f'first_ms={(times[0] - speech.started) * 1000:.1f} elapsed_s={elapsed:.3f} '
-          f'p95_gap_ms={p95:.2f} max_gap_ms={max(gaps):.2f} gaps_over_40ms={sum(x > 40 for x in gaps)} '
+          f'under_5ms={bursts} p95_gap_ms={p95:.2f} max_gap_ms={max(gaps):.2f} gaps_over_40ms={sum(x > 40 for x in gaps)} '
           f'ffmpeg_cpu_ms={(child_cpu() - cpu) * 1000:.1f} python_cpu_ms={(process_time() - python) * 1000:.1f}',
           flush=True)
     result = len(times), voice.digest.digest()
@@ -95,6 +106,12 @@ async def measure(seconds, mp3, expected=None):
         assert result == expected, '캐시 재생 패킷 불일치'
     assert ok and seconds * 50 <= len(times) <= seconds * 50 + 6, '재생이 끝까지 진행되지 않았습니다.'
     assert abs(elapsed - seconds) < 1, '실시간 재생 간격 이탈'
+    assert bursts <= 1 and p95 < 35, '패킷 송신 간격 이탈'
+    if delay is not None:
+        assert speech.opus is None
+        if delay == 0.04:
+            assert times[0] - speech.started < 0.5
+        return result, max(gaps)
     return result
 
 
@@ -105,6 +122,20 @@ async def main():
         for name in ('memory.max', 'cpu.max'):
             if (root / name).exists():
                 print(name, (root / name).read_text().strip())
+        if '--jitter' in sys.argv:
+            clip = make_clip(3)
+            engine = SimpleNamespace(rate='0', pitch='0', voice='test', startup_buffer=0.0)
+            reference = None
+            for pause, initial in ((0.04, 3072), (0.35, 3072), (0.65, 3072), (0.85, 3072), (0.65, 1024)):
+                engine.startup_buffer = 0.0
+                data, gap = await measure(3, clip, delay=pause, initial=initial, engine=engine)
+                reference = reference or data
+                assert data == reference
+                if pause == 0.85:
+                    assert 0 < engine.startup_buffer <= 0.6
+                    data, buffered_gap = await measure(3, clip, delay=pause, engine=engine)
+                    assert data == reference and buffered_gap < gap / 2
+            return
         for seconds in (5, 15, 30, 60):
             clip = make_clip(seconds)
             result = await measure(seconds, clip)
@@ -112,6 +143,8 @@ async def main():
                 await measure(seconds, clip, result)
     finally:
         await bot.close()
+        if (root / 'memory.peak').exists():
+            print('memory.peak', (root / 'memory.peak').read_text().strip())
 
 
 if __name__ == '__main__':
