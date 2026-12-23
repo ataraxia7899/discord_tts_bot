@@ -1,5 +1,6 @@
 """실제 FFmpeg의 Opus 출력을 확인합니다. 네트워크·Discord 연결은 없습니다."""
 import asyncio
+from array import array
 import subprocess
 import threading
 from types import SimpleNamespace as NS
@@ -10,7 +11,28 @@ import discord
 
 from src.handlers import message_handler as handler
 from src.tts.audio_cache import audio_cache
-from src.tts.streaming import Speech
+from src.tts.streaming import LEADING_SILENCE_FILTER, Speech
+
+
+class LeadingSilenceTests(unittest.TestCase):
+    def test_only_long_leading_silence_is_shortened(self):
+        # 24kHz 모노. 첫 40ms는 감지 기준보다 작은 자음을 모사합니다.
+        phrase = [10] * 960 + [3000] * 2400 + [0] * 6000 + [4000] * 2400 + [0] * 2400
+        for silence_ms in (0, 10, 300):
+            with self.subTest(silence_ms=silence_ms):
+                raw = array('h', [0] * (24 * silence_ms) + phrase)
+                result = subprocess.check_output([
+                    handler.FFMPEG_EXECUTABLE, '-loglevel', 'error',
+                    '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0',
+                    '-af', LEADING_SILENCE_FILTER, '-f', 's16le', 'pipe:1',
+                ], input=raw.tobytes(), timeout=10)
+                samples = array('h', result)
+                first = samples.index(3000)
+                self.assertAlmostEqual(first, 24 * min(silence_ms + 40, 60), delta=3)
+                self.assertGreaterEqual(samples[:first].count(10), 957)
+                # 첫 소리 이후에는 중간의 250ms 쉼과 끝의 100ms까지 유지합니다.
+                self.assertEqual(samples[-10800:], raw[-10800:])
+                self.assertAlmostEqual(len(samples) - first, 13200, delta=3)
 
 
 class LocalPlayer:
@@ -112,6 +134,12 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state.worker)
 
     async def test_finished_audio_replays_identical_packets_without_ffmpeg_or_edge(self):
+        # 앞에 300ms 무음이 있는 1초짜리 소리로 실제 인코딩과 캐시 경로를 확인합니다.
+        self.mp3 = subprocess.check_output([
+            handler.FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 'lavfi',
+            '-i', 'sine=frequency=440:sample_rate=24000:duration=1,adelay=300',
+            '-ac', '1', '-b:a', '48k', '-f', 'mp3', 'pipe:1',
+        ], timeout=15)
         engine = NS(voice='test', rate='0', pitch='0', stream=self.stream)
         self.release.set()
         with patch('discord.voice_client.AudioPlayer', LocalPlayer):
@@ -122,7 +150,7 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
             await prepared.task
             self.assertIsNone(prepared.opus)
             await asyncio.wait_for(handler.play_audio(self.client, first), 3)
-            self.assertGreater(len(self.client.packets), 95)
+            self.assertIn(len(self.client.packets), range(53, 57))
             prepared.refresh_opus()
             self.assertTrue(prepared.opus)
             with patch.object(handler, 'StreamingOpusAudio') as ffmpeg, \

@@ -20,6 +20,12 @@ MP3_BYTES_PER_SECOND = 48000 // 8
 INITIAL_BYTES = 4096  # 약 0.68초
 BATCH_BYTES = MP3_BYTES_PER_SECOND // 4
 
+# 첫 소리 앞의 무음만 줄입니다. 약한 첫 자음을 위해 직전 60ms까지 보존합니다.
+LEADING_SILENCE_FILTER = (
+    "silenceremove=start_periods=1:start_threshold=-56dB:"
+    "start_silence=0.060:detection=peak:window=0.005"
+)
+
 
 class PacketClock:
     """재생 스레드에서 지연된 패킷을 따라잡으려고 몰아서 보내지 않도록 합니다."""
@@ -176,7 +182,10 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
         super().__init__(
             speech.chunks, pipe=True, executable=executable, bitrate=64,
             before_options="-f mp3 -probesize 1024 -analyzeduration 1 -threads 1",
-            options="-threads 1 -compression_level 3 -page_duration 20000 -flush_packets 1",
+            options=(
+                f"-af {LEADING_SILENCE_FILTER} "
+                "-threads 1 -compression_level 3 -page_duration 20000 -flush_packets 1"
+            ),
         )
 
     def _pipe_writer(self, chunks: SimpleQueue[bytes]) -> None:
