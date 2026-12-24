@@ -49,14 +49,19 @@ def ms(value):
 class PlaybackTrace:
     mode: str = '일반'
     trim_tail: bool = False
+    trim_ms: int = 0
+    prior_sound: float | None = None
+    prior_packet: float | None = None
+    sound_at: float | None = None
+    packet_end: float | None = None
     opus_oversize: bool = False
     join: float = 0.0
     previous: float = 0.0
     slot: float = 0.0
-    finish_wait: float = 0.0
     lag: float = 0.0
     request: float | None = None
     edge: EdgeTiming = field(default_factory=EdgeTiming)
+    memory_before: int | None = None
     memory_sample: int = 0
     memory_parts: Memory | None = None
     cpu_start: float | None = None
@@ -65,6 +70,7 @@ class PlaybackTrace:
     def monitor(self):
         """재생 중 100ms 타이머가 늦게 실행된 정도를 측정합니다."""
         loop = asyncio.get_running_loop()
+        self.memory_before = memory_usage()
         self.play_start = time.perf_counter()
         self.cpu_start = cpu_time()
         self._sample_at = loop.time()
@@ -79,7 +85,8 @@ class PlaybackTrace:
             usage = memory_usage() or 0
             if usage > self.memory_sample:
                 self.memory_sample = usage
-                self.memory_parts = Memory.sample(usage)
+                if usage > metrics.memory_peak:
+                    self.memory_parts = Memory.sample(usage)
             self._sample_at = now + 1
         self._next = now + 0.1
         self._timer = self._loop.call_at(self._next, self._tick)
@@ -111,24 +118,31 @@ def log_item(sequence, speech, first_packet, clock):
     edge = trace.edge
     delay = first_packet - speech.received if first_packet is not None else None
     onset = sound_delay(speech, clock) if delay is not None else None
+    gaps = ''
+    if trace.mode == '연속' and first_packet is not None and trace.prior_packet:
+        gap = first_packet - trace.prior_packet
+        sound_gap = speech.received + onset - trace.prior_sound if onset and trace.prior_sound else None
+        gaps = f' 패킷사이={ms(gap)} 발음사이={ms(sound_gap)}'
+    extra = f" 끝단축={trace.trim_ms}{gaps}" if trace.trim_ms or gaps else ''
     if (delay is not None and delay < 1.5 and not edge.errors and not edge.cooldown
-            and trace.lag < .06 and clock and not clock.late):
-        logger.info("TTS #%d %s 성공 캐시=%s 첫패킷=%s 발음추정=%s Edge첫수신=%s CPU=%s",
+            and trace.lag < .06 and clock and not clock.late and edge.recovery is None):
+        logger.info("TTS #%d %s 성공 캐시=%s 첫패킷=%s 발음추정=%s Edge첫수신=%s CPU=%s%s",
                     sequence, trace.mode, cache, ms(delay), ms(onset),
-                    ms(first - request if first and request else None), usage)
+                    ms(first - request if first and request else None), usage, extra)
         return
     logger.info(
-        'TTS #%d %s %s 캐시=%s 끝무음검사=%s (ms) 합성전=%s 요청전=%s Edge첫수신=%s 버퍼=%s 짧은말대기=%s '
+        'TTS #%d %s %s 캐시=%s 끝무음검사=%s (ms) 합성전=%s 요청전=%s Edge첫수신=%s 버퍼=%s '
         '입장=%s 앞문장잔여=%s FFmpeg대기=%s 인코딩=%s 첫패킷=%s 발음추정=%s '
         '재생구간=%s 지연횟수=%d 첫지연위치=%s 최대간격=%s 최대위치=%s 루프지연=%s CPU=%s '
         '초기300ms지연=%d 초기최대간격=%s 시도=%d 오류=%s 재시도대기=%s 공통대기=%s '
-        'DNS=%s 연결(DNS포함)=%s 연결후첫수신=%s',
+        'DNS=%s 연결(DNS포함)=%s 연결후첫수신=%s '
+        '합성슬롯=%s 실패단계=%s 복구=%s 중단시점=%s 수신바이트=%d%s',
         sequence, trace.mode, '성공' if first_packet is not None else '실패', cache,
         '적용' if trace.trim_tail else '생략',
         ms(speech.started - speech.received), ms(request - speech.started if request else None),
         ms(first - request if first and request else None),
         ms(speech.ready_at - first if first and speech.ready_at else None),
-        ms(trace.finish_wait), ms(trace.join), ms(trace.previous), ms(trace.slot),
+        ms(trace.join), ms(trace.previous), ms(trace.slot),
         ms(first_packet - speech.encoder_started if first_packet and speech.encoder_started else None),
         ms(first_packet - speech.received if first_packet else None),
         ms(onset),
@@ -138,6 +152,8 @@ def log_item(sequence, speech, first_packet, clock):
         ms(clock.early_gap if clock else None), edge.attempts, ','.join(edge.errors) or '-',
         ms(edge.backoff), ms(edge.cooldown), ms(edge.dns), ms(edge.connect),
         ms(first - edge.connected_at if first and edge.connected_at else None),
+        ms(edge.slot_wait), edge.failure_phase or '-', ms(edge.recovery), ms(edge.interrupted_at),
+        edge.received_bytes, extra,
     )
 
 
@@ -164,6 +180,10 @@ class PlaybackMetrics:
         self.retried = deque(maxlen=128)
         self.peak_parts = Memory(None, None, None)
         self.baseline = None
+        self.by_voice = {}
+        self.by_request = {}
+        self.last_stop = self.last_cpu = self.idle_cpu = None
+        self.pressure_baseline = None
         self.max_gap = 0.0
         self.wait = deque(maxlen=128)
         self.generation = deque(maxlen=128)
@@ -183,7 +203,20 @@ class PlaybackMetrics:
         edge = speech.trace.edge if isinstance(speech.trace, PlaybackTrace) else EdgeTiming()
         self.retries += max(0, edge.attempts - 1)
         self.errors.update(edge.errors)
-        if isinstance(speech.trace, PlaybackTrace):
+        trace = speech.trace
+        if isinstance(trace, PlaybackTrace):
+            if trace.play_start and trace.cpu_start is not None:
+                if self.last_stop and trace.play_start - self.last_stop >= 1:
+                    self.idle_cpu = 100 * (trace.cpu_start - self.last_cpu) / (trace.play_start - self.last_stop)
+                self.last_stop, self.last_cpu = time.perf_counter(), cpu_time()
+            if trace.request and speech.first_audio:
+                latency = speech.first_audio - trace.request
+                voice = getattr(speech, 'voice', None)
+                if isinstance(voice, str) and voice.startswith('ko-KR-') and voice.isascii() and len(voice) < 64:
+                    if voice in self.by_voice or len(self.by_voice) < 16:
+                        self.by_voice.setdefault(voice, deque(maxlen=64)).append(latency)
+                if edge.mode:
+                    self.by_request.setdefault(edge.mode, deque(maxlen=64)).append(latency)
             log_item(self.total, speech, first_packet, clock)
             if speech.trace.opus_oversize:
                 audio_cache.stats["opus_oversize"] += 1
@@ -226,7 +259,20 @@ class PlaybackMetrics:
             if self.baseline is None:
                 self.baseline = current
             trend = current - self.baseline if current is not None else None
-            audio_cache.maintain(memory.pressure(limit))
+            before = audio_cache.disk_bytes()
+            pressure = memory.pressure(limit)
+            audio_cache.maintain(pressure)
+            change = memory.working - self.pressure_baseline if (
+                self.pressure_baseline is not None and memory.working is not None) else None
+            self.pressure_baseline = memory.working if pressure else None
+            start = trace.memory_before if isinstance(trace, PlaybackTrace) else None
+            logger.info(
+                'Edge평균(ms) 음성=%s 요청=%s 재생전=%s 재생후=%s 대기구간CPU=%s '
+                '캐시디스크=%s→%s 직전축소후작업량변화=%s',
+                {k: mean_ms(v) for k, v in self.by_voice.items()},
+                {k: mean_ms(v) for k, v in self.by_request.items()},
+                mib(start), mib(current), f'{self.idle_cpu:.1f}%' if self.idle_cpu is not None else 'N/A',
+                mib(before), mib(audio_cache.disk_bytes()), mib(change))
             delta = 'N/A'
             if throttled.isdigit():
                 if self.previous_throttled is not None:

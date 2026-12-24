@@ -117,13 +117,16 @@ async def measure(seconds, mp3, expected=None, *, delay=None, initial=3072, engi
     return result
 
 
-async def short_burst(profile=False):
+async def short_burst(profile=False, replay=False):
     """실제 FIFO와 재생 스레드로 긴 끝 무음이 있는 짧은 음성 6건을 처리합니다."""
     mp3 = subprocess.check_output([
         FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 'lavfi',
         '-i', 'sine=frequency=480:sample_rate=24000:duration=0.32,adelay=250,apad=pad_dur=1.15',
         '-ac', '1', '-b:a', '48k', '-f', 'mp3', 'pipe:1',
     ], timeout=30)
+    # #8~12 완료 시각에서 첫 패킷과 재생 구간을 빼고 중복 인코딩 구간을 더한 근삿값입니다.
+    offsets = (0, 1.670, 3.995, 4.953, 6.023)
+    first_audio = (1.067, 1.204, .805, .962, .815)
     arrivals = []
     generated = []
     starts = []
@@ -132,8 +135,8 @@ async def short_burst(profile=False):
 
     async def stream(text, receive):
         generated.append(text)
-        if profile:
-            await asyncio.sleep(.9)
+        if profile or replay:
+            await asyncio.sleep(first_audio[len(generated) - 1] if replay else .9)
             for offset in range(0, len(mp3), 720):
                 receive(mp3[offset:offset + 720])
                 await asyncio.sleep(.014)
@@ -149,9 +152,11 @@ async def short_burst(profile=False):
 
     voice.play = play
     engine = SimpleNamespace(stream=stream, rate='0', pitch='0', voice='burst')
-    items = list('가나다라마바')
+    items = list('사아자차카' if replay else '가나다라마바')
     with patch.object(handler, 'get_tts_engine', return_value=engine):
-        for text in items:
+        for i, text in enumerate(items):
+            if replay and arrivals:
+                await asyncio.sleep(max(0, arrivals[0] + offsets[i] - perf_counter()))
             if profile and arrivals:
                 await asyncio.sleep(.85)
             arrivals.append(perf_counter())
@@ -161,13 +166,17 @@ async def short_burst(profile=False):
     counts = [b - a for a, b in zip(starts, starts[1:])]
     print('short burst packets', counts, flush=True)
     assert generated == items and len(counts) == len(items)
-    if profile:
+    if replay:
+        assert all(27 <= n <= 33 for n in counts), counts
+        print('replay delays_ms', [round(1000 * (voice.times[pos] - t))
+                                  for pos, t in zip(starts, arrivals)])
+    elif profile:
         assert all(27 <= n <= 33 or 75 <= n <= 95 for n in counts), counts
         delays = [round(1000 * (voice.times[index] - sent))
                   for index, sent in zip(starts, arrivals)]
         print('profile delays_ms', delays, 'mean_ms', round(sum(delays) / len(delays)), flush=True)
     else:
-        assert counts[0] >= 75 and all(27 <= n <= 33 for n in counts[1:])
+        assert all(27 <= n <= 33 for n in counts), counts
 
 
 async def main():
@@ -195,6 +204,7 @@ async def main():
                     assert data == reference and buffered_gap < gap / 2
             return
         await short_burst()
+        await short_burst(replay=True)
         for seconds in (5, 15, 30, 60):
             clip = make_clip(seconds)
             result = await measure(seconds, clip)

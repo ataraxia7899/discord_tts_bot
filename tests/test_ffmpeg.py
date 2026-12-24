@@ -137,6 +137,7 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.client.first.wait(), timeout=3)
                 process = self.client.source._process
                 writer = self.client.source._pipe_writer_thread
+                reader = self.client.source._reader
                 producer = state.playing.task
             finally:
                 await asyncio.wait_for(handler.clear_playback(77, self.client), timeout=3)
@@ -144,7 +145,44 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(process.poll())
         writer.join(timeout=1)
         self.assertFalse(writer.is_alive())
+        self.assertFalse(reader.is_alive())
         self.assertIsNone(state.worker)
+
+    async def test_live_tail_cache_and_internal_pause(self):
+        # 중간 400ms 무음 뒤 약한 끝소리, 그 다음 900ms 무음만 단축합니다.
+        samples = array('h', [0] * 4800 + [3400] * 4800 + [0] * 9600 + [500] * 4800 + [0] * 21600)
+        self.mp3 = subprocess.check_output([
+            handler.FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 's16le', '-ar', '24000',
+            '-ac', '1', '-i', 'pipe:0', '-b:a', '48k', '-f', 'mp3', 'pipe:1',
+        ], input=samples.tobytes(), timeout=10)
+
+        async def stream(text, receive):
+            receive(self.mp3[:3072])
+            await asyncio.sleep(.08)
+            receive(self.mp3[3072:])
+
+        engine = NS(voice='test', rate='0', pitch='0', stream=stream)
+        with patch('discord.voice_client.AudioPlayer', LocalPlayer):
+            speech = Speech(10, engine, '끝 검사')
+            await speech.ready.wait()
+            self.assertFalse(speech.complete)
+            self.assertTrue(await asyncio.wait_for(handler.play_audio(self.client, speech), 5))
+            packets = self.client.packets[:]
+            self.assertGreater(speech.trace.trim_ms, 500)
+            self.assertTrue(51 <= len(packets) <= 60, len(packets))
+            self.assertGreater(speech.sound_end, .83)
+            self.client.packets.clear()
+            cached = Speech(10, engine, '끝 검사')
+            await cached.task
+            self.assertEqual(cached.sound_end, speech.sound_end)
+            self.assertIsNotNone(cached.opus)
+            self.assertTrue(await handler.play_audio(self.client, cached))
+            self.assertEqual(packets, self.client.packets)
+            self.client.packets.clear()
+            done = Speech(10, engine, '완료 후 검사')
+            await done.task
+            self.assertTrue(await handler.play_audio(self.client, done))
+            self.assertLessEqual(abs(len(packets) - len(self.client.packets)), 2)
 
     async def test_finished_audio_replays_identical_packets_without_ffmpeg_or_edge(self):
         # 앞에 300ms 무음이 있는 1초짜리 소리로 실제 인코딩과 캐시 경로를 확인합니다.

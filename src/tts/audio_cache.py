@@ -3,6 +3,7 @@ from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 import logging
+import os
 import tempfile
 import time
 from typing import BinaryIO
@@ -31,6 +32,7 @@ class Clip:
     guild_id: int | None
     message_id: int | None
     onset: float | None
+    sound_end: float | None
 
 
 class AudioCache:
@@ -42,6 +44,14 @@ class AudioCache:
         self._access = {}
         self.stats = Counter()
         self.capacity = MAX_ENTRIES
+
+    def disk_bytes(self):
+        if self._file is None:
+            return 0
+        try:
+            return os.fstat(self._file.fileno()).st_blocks * 512
+        except (AttributeError, OSError, ValueError):
+            return None
 
     def maintain(self, pressure: bool = False) -> None:
         """최근 사용 순으로 만료합니다. 사용량이 높으면 가장 오래된 항목부터 줄입니다."""
@@ -91,6 +101,10 @@ class AudioCache:
         clip = self._clips.get(key)
         return clip.onset if clip and clip.opus else None
 
+    def sound_end(self, key):
+        clip = self._clips.get(key)
+        return clip.sound_end if clip and clip.opus else None
+
     def has_opus(self, key: bytes | None) -> bool:
         clip = self._clips.get(key)
         return bool(clip and clip.opus)
@@ -121,7 +135,7 @@ class AudioCache:
 
     def put(self, key: bytes | None, data: bytes | bytearray, *, opus=False,
             guild_id: int | None = None, message_id: int | None = None,
-            onset: float | None = None) -> None:
+            onset: float | None = None, sound_end: float | None = None) -> None:
         if key is None or not data:
             return
         if len(data) > MAX_CLIP_BYTES:
@@ -154,7 +168,7 @@ class AudioCache:
             self._file.flush()
             self._access[key] = time.monotonic()
             self.stats["opus" if opus else "mp3"] += 1
-            self._clips[key] = Clip(offset, len(data), crc32(data), opus, guild_id, message_id, onset)
+            self._clips[key] = Clip(offset, len(data), crc32(data), opus, guild_id, message_id, onset, sound_end)
         except OSError:
             self.stats["io"] += 1
             logger.warning("음성 캐시 저장 실패")

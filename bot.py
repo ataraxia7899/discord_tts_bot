@@ -10,6 +10,15 @@ Discord TTS Bot
 """
 import discord
 import logging
+from pathlib import Path
+import hashlib
+import os
+import platform
+import re
+import subprocess
+import edge_tts
+from src.handlers.message_handler import FFMPEG_EXECUTABLE
+from src.tts.resources import cpu_info, limit_bytes, mib
 from discord.ext import commands
 from src.config import Config
 from src.tts.audio_cache import audio_cache
@@ -24,6 +33,44 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 logging.getLogger("discord.player").setLevel(logging.WARNING)
+
+
+def revision():
+    root = Path(__file__).resolve().parent
+    for name in ('GITHUB_SHA', 'GIT_COMMIT', 'SOURCE_VERSION'):
+        value = os.getenv(name, '')
+        if re.fullmatch(r'[a-fA-F0-9]{7,64}', value):
+            return '커밋 ' + value[:10]
+    try:
+        if (root / '.git').exists():
+            result = subprocess.run(['git', 'rev-parse', '--short=10', 'HEAD'], cwd=root, timeout=2,
+                                    capture_output=True, text=True)
+            if result.returncode == 0 and re.fullmatch('[0-9a-f]{10,40}', result.stdout.strip()):
+                return '커밋 ' + result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # ZIP 배포처럼 Git 이력이 없어도 동일한 파일 구성인지 비교할 수 있습니다.
+    digest = hashlib.sha256()
+    try:
+        for path in [root / 'bot.py', *sorted((root / 'src').rglob('*.py'))]:
+            digest.update(path.relative_to(root).as_posix().encode())
+            digest.update(path.read_bytes())
+        return '코드 식별값 ' + digest.hexdigest()[:12]
+    except OSError:
+        return '버전 확인 불가'
+
+
+def log_runtime():
+    version = 'N/A'
+    try:
+        probe = subprocess.run([FFMPEG_EXECUTABLE, '-version'], timeout=3, capture_output=True, text=True)
+        if probe.returncode == 0:
+            version = probe.stdout.split()[2]
+    except (OSError, IndexError, subprocess.TimeoutExpired):
+        pass
+    logger.info("TTS 봇 %s | Python %s | Edge %s | FFmpeg %s (%s) | CPU %s | 메모리 %s",
+                revision(), platform.python_version(), edge_tts.__version__, version,
+                FFMPEG_EXECUTABLE, cpu_info()[0], mib(limit_bytes()))
 
 
 class TTSBot(commands.Bot):
@@ -48,6 +95,8 @@ class TTSBot(commands.Bot):
     
     async def on_ready(self):
         """봇이 준비되면 상태 메시지 설정"""
+        if hasattr(self, "reset_gateway_stats"):
+            self.reset_gateway_stats()
         await self.change_presence(
             activity=discord.Game(name="/setup으로 시작")
         )
@@ -79,7 +128,7 @@ def main():
     register_voice_handler(bot)
     
     # 봇 실행
-    logger.info("Starting bot...")
+    log_runtime()
     bot.run(config.discord_token, log_handler=None)
 
 

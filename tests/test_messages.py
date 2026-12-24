@@ -155,7 +155,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.room.connect.assert_awaited_once()
         self.assertEqual(self.played, ['철수 님, 하나', '둘'])
 
-    async def test_wait_only_for_backlogged_short_clip_and_classify_idle_message(self):
+    async def test_stream_backlogged_short_clips_without_waiting_and_classify_idle_message(self):
         seen = []
 
         async def stream(text, receive):
@@ -164,7 +164,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             receive(b'last')
 
         async def play(voice, speech):
-            seen.append((speech.trace.mode, speech.complete, speech.trace.finish_wait))
+            seen.append((speech.trace.mode, speech.complete))
 
         self.engine.stream = stream
         with patch.object(handler, 'play_audio', play):
@@ -174,9 +174,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.on_message(self.msg('테스트', 5))
             await asyncio.wait_for(self.state.worker, 1)
         self.assertEqual([row[0] for row in seen], ['일반', '연속', '연속', '연속', '일반'])
-        self.assertEqual([row[1] for row in seen], [False, True, True, False, False])
-        self.assertTrue(all(seen[i][2] > 0 for i in (1, 2)))
-        self.assertTrue(all(seen[i][2] == 0 for i in (0, 3, 4)))
+        self.assertEqual([row[1] for row in seen], [False] * 5)
 
     async def test_edit_prefetch_delete_and_preserve_order(self):
         await self.bot.on_message(self.msg('시작'))
@@ -482,12 +480,16 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.on_message(self.msg('재개'))
         await asyncio.wait_for(self.started.wait(), 1)
         self.bot.guilds = [self.guild]
-        self.guild.get_channel_or_thread = Mock(return_value=NS(permissions_for=lambda _: NS(view_channel=False)))
+        self.guild.get_channel_or_thread = Mock(return_value=NS(id=5, permissions_for=lambda _: NS(view_channel=False)))
         await self.bot.on_disconnect()
         await self.bot.on_disconnect()
         with self.assertLogs(handler.logger, 'INFO') as logs:
             await self.bot.on_resumed()
         self.assertIn('세션 복구 누적=1', logs.output[0])
+        self.bot.reset_gateway_stats()
+        with self.assertLogs(handler.logger, 'INFO') as restarted:
+            await self.bot.on_resumed()
+        self.assertIn('누적=1 복구시간(ms)=-', restarted.output[0])
         self.assertIsNone(self.state.worker)
 
     async def test_speak_permission_revoked_while_playing(self):
@@ -528,6 +530,60 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.state.playing)
             self.assertFalse(self.state.queue)
         self.assertEqual(len(self.played), 100)
+
+    async def test_recovery_preserves_channel_and_order(self):
+        await self.bot.on_message(self.msg('처음'))
+        await asyncio.wait_for(self.started.wait(), 1)
+        self.voice.is_connected.return_value = False
+        self.voice.wait_until_connected = Mock(side_effect=lambda _: setattr(self.voice.is_connected, 'return_value', True))
+        await self.bot.on_message(self.msg('다음', 11))
+        self.release.set()
+        await asyncio.wait_for(self.state.worker, 1)
+        self.assertEqual(self.played, ['철수 님, 처음', '다음'])
+        self.voice.wait_until_connected.assert_called_once()
+
+    async def test_new_message_while_terminal_warning_is_in_flight(self):
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            entered.set()
+            await resume.wait()
+
+        self.channel.send.side_effect = hold
+        with patch.object(handler, '_wait_connected', AsyncMock(return_value=False)):
+            await self.bot.on_message(self.msg('이전'))
+            old = self.state.worker
+            await asyncio.wait_for(entered.wait(), 1)
+        await self.bot.on_message(self.msg('새 문장', 11))
+        new = self.state.worker
+        await asyncio.wait_for(self.started.wait(), 1)
+        resume.set()
+        await asyncio.wait_for(old, 1)
+        self.assertIs(self.state.worker, new)
+        self.release.set()
+        await asyncio.wait_for(new, 1)
+        self.assertEqual(self.played, ['철수 님, 새 문장'])
+
+    async def test_failed_warning_does_not_discard_next_message(self):
+        self.channel.send.side_effect = OSError()
+        with patch.object(handler, 'play_audio', AsyncMock(side_effect=[False, True])) as play:
+            await self.bot.on_message(self.msg('시작'))
+            await self.bot.on_message(self.msg('끝', 11))
+            await asyncio.wait_for(self.state.worker, 1)
+            self.assertEqual(play.await_count, 2)
+
+    async def test_encode_release_is_idempotent(self):
+        slot = asyncio.Semaphore(1)
+        with patch.object(handler, 'FFMPEG_SLOT', slot):
+            async with handler._encoder_slot(self.state) as done:
+                self.assertTrue(slot.locked())
+                done()
+                self.assertFalse(slot.locked())
+                await slot.acquire()
+            done()
+            self.assertTrue(slot.locked())
+            slot.release()
 
     async def test_playback_error_notice(self):
         with patch.object(handler, 'play_audio', AsyncMock(return_value=False)):
