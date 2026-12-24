@@ -1,6 +1,6 @@
 """Edge TTS 생성: 요청 직렬화, 제한된 재시도 및 공통 429 대기시간."""
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -24,6 +24,7 @@ request_start: ContextVar[float | None] = ContextVar('edge_request_start', defau
 _generation_semaphore = asyncio.Semaphore(1)
 _cooldown_until = 0.0
 _outage_count = 0
+_empty_streak = 0
 MAX_RETRIES = 3
 BASE_RETRY_DELAY = 2.0
 MAX_RETRY_DELAY = 30.0
@@ -38,6 +39,13 @@ OUTAGE_COOLDOWN = 15.0
 @dataclass
 class EdgeTiming:
     attempts: int = 0
+    on_wait: Callable[[], Awaitable[None]] | None = None
+    failure_phase: str = ''
+    slot_wait: float = 0
+    recovery: float | None = None
+    mode: str = ''
+    interrupted_at: float | None = None
+    received_bytes: int = 0
     errors: list[str] = field(default_factory=list)
     backoff: float = 0.0
     cooldown: float = 0.0
@@ -90,7 +98,12 @@ class EdgeResolver(aiohttp.ThreadedResolver):
                     info.dns = 0.0
                 return [entry.copy() for entry in addresses]
         start = perf_counter()
-        addresses = await super().resolve(host, port, family)
+        try:
+            addresses = await super().resolve(host, port, family)
+        except OSError:
+            if info:
+                info.failure_phase = 'DNS'
+            raise
         if info:
             info.dns = perf_counter() - start
         if addresses:
@@ -118,6 +131,7 @@ class EdgeTTSEngine(TTSEngine):
         self.rate = rate
         self.pitch = pitch
         self.startup_buffer = 0.0
+        self._last_request = self._failed_at = None
         self._resolver = None
 
     async def generate(self, text: str, filename: str) -> None:
@@ -167,8 +181,8 @@ class EdgeTTSEngine(TTSEngine):
             yield chunk
 
     async def _request(self, text: str, target: Path | Callable[[bytes], None]) -> None:
-        # 첫 시도부터 재시도 대기까지 제한합니다. 스트리밍 시작 후에는 기존 유휴 제한만 적용합니다.
-        async with asyncio.timeout(None) as budget:
+        # 최초 슬롯과 공통 대기를 포함해 첫 음성 수신까지 제한합니다. 스트리밍 시작 후에는 기존 유휴 제한만 적용합니다.
+        async with asyncio.timeout(None if isinstance(target, Path) else FIRST_AUDIO_BUDGET) as budget:
             try:
                 await self._attempts(text, target, budget)
             except asyncio.CancelledError:
@@ -179,23 +193,33 @@ class EdgeTTSEngine(TTSEngine):
                 raise
 
     async def _attempts(self, text, target, budget):
-        global _cooldown_until, _outage_count
+        global _cooldown_until, _outage_count, _empty_streak
         info = request_info.get()
         started = False
+        loop = asyncio.get_running_loop()
+        if info:
+            info.mode = ('최초' if self._last_request is None else
+                         '휴식후' if loop.time() - self._last_request >= 60 else '연속요청')
         # 429와 최종 실패에는 공통 대기시간을 둡니다. 개별 연결 재시도는 슬롯 밖에서 기다립니다.
         for attempt in range(MAX_RETRIES + 1):
+            slot_at = loop.time()
             async with _generation_semaphore:
-                loop = asyncio.get_running_loop()
+                if info:
+                    info.slot_wait += loop.time() - slot_at
                 remaining = _cooldown_until - loop.time()
                 if remaining > 0:
                     start = loop.time()
                     try:
-                        await asyncio.sleep(remaining)
+                        if info and info.on_wait and remaining >= 5:
+                            try:
+                                await asyncio.wait_for(info.on_wait(), 1)
+                            except TimeoutError:
+                                logger.warning("요청 제한 안내 시간 초과")
+                        await asyncio.sleep(max(0, _cooldown_until - loop.time()))
                     finally:
                         if info:
                             info.cooldown += loop.time() - start
-                if not isinstance(target, Path) and budget.when() is None:
-                    budget.reschedule(loop.time() + FIRST_AUDIO_BUDGET)
+                self._last_request = loop.time()
                 if info:
                     info.attempts += 1
                     info.dns = info.connect = info.connected_at = None
@@ -213,14 +237,27 @@ class EdgeTTSEngine(TTSEngine):
                                     if chunk["type"] == "audio" and chunk["data"]:
                                         if not started:
                                             budget.reschedule(None)
+                                            if info and self._failed_at is not None:
+                                                info.recovery = loop.time() - self._failed_at
                                         target(chunk["data"])
+                                        if info:
+                                            info.received_bytes += len(chunk["data"])
                                         started = True
                                         idle.reschedule(loop.time() + AUDIO_IDLE_TIMEOUT)
                             if not started:
                                 raise NoAudioReceived("TTS returned no audio data")
-                    _outage_count = 0
+                    _outage_count = _empty_streak = 0
+                    self._failed_at = None
                     return
                 except (aiohttp.ClientError, TimeoutError, NoAudioReceived) as error:
+                    if self._failed_at is None:
+                        self._failed_at = loop.time()
+                    if info:
+                        if started:
+                            info.interrupted_at = perf_counter() - request_start.get()
+                            info.failure_phase = '수신중'
+                        elif info.failure_phase != 'DNS':
+                            info.failure_phase = '첫수신' if info.connected_at or isinstance(error, NoAudioReceived) else '연결'
                     self._resolver = None
                     status = getattr(error, "status", None)
                     if info:
@@ -241,8 +278,11 @@ class EdgeTTSEngine(TTSEngine):
                             _cooldown_until, asyncio.get_running_loop().time() + delay
                         )
                     # 전달한 음성을 처음부터 다시 재생하지 않습니다.
+                    empty = isinstance(error, NoAudioReceived)
+                    if not started and attempt == MAX_RETRIES and empty:
+                        _empty_streak += 1
                     if (not started and attempt == MAX_RETRIES and status != 429
-                            and not isinstance(error, NoAudioReceived)):
+                            and (not empty or _empty_streak >= 2)):
                         # 한 문장에서만 반복된 빈 응답으로 다른 서버까지 멈추지 않습니다.
                         wait = OUTAGE_COOLDOWN * (2 ** _outage_count)
                         _outage_count = min(2, _outage_count + 1)

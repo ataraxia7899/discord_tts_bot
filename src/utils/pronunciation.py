@@ -13,7 +13,7 @@ WORDS = {
     'rtx': '알티엑스', 'gtx': '지티엑스',
     'cpu': '씨피유', 'gpu': '지피유', 'ram': '램',
 }
-UNITS = {'승': '승', '패': '패', '어시': '어시', '인큐': '인큐', '인팟': '인팟',
+UNITS = {'강': '강', '단계': '단계', '승': '승', '패': '패', '어시': '어시', '인큐': '인큐', '인팟': '인팟',
          'kb': '킬로바이트', 'gbps': '기가비피에스', 'kbps': '킬로비피에스',
          '원': '원', '년': '년', '분': '분', '초': '초', 'hz': '헤르츠', 'ms': '밀리초',
          'gb': '기가바이트', 'mb': '메가바이트', 'tb': '테라바이트', 'mbps': '메가비피에스',
@@ -40,8 +40,8 @@ RANGE_SEPARATOR = r'\s*[~∼–-]\s*'
 AMOUNT = r'(?:\d{1,3}(?:,\d{3}){1,3}|\d{1,9})(?:\.\d{1,4})?'
 MONEY_RANGE = re.compile(
     rf'(?<![\d.,])({AMOUNT})\s*([천만]?)\s*(원?){RANGE_SEPARATOR}({AMOUNT})\s*([천만]?)\s*원')
-TIME_PART = r'(?:[01]?\d|2[0-3])(?::[0-5]\d|\s*시(?!간)(?:\s*[0-5]?\d\s*분)?)'
-TIME_RANGE = re.compile(rf'(?<![\d:])({TIME_PART}){RANGE_SEPARATOR}((?:오전\s*|오후\s*)?{TIME_PART})(?![\d:])')
+TIME_PART = r'(?:[01]?\d|2[0-3])(?::[0-5]\d|\s*시(?!간)(?:\s*(?:[0-5]?\d\s*분|반))?)'
+TIME_RANGE = re.compile(rf'(?<![\d:])({TIME_PART}){RANGE_SEPARATOR}((?:오전\s*|오후\s*)?{TIME_PART})(?![\d:])(?:\s*까지)?')
 UNIT_RANGE = re.compile(
     rf'(?<![\d.,:])(-?{AMOUNT})\s*(분|초|일|도|%|km|kg|ms|cm|gb|mb|hz|fps|ghz|mbps|gbps)?{RANGE_SEPARATOR}'
     rf'(-?{AMOUNT})\s*(분|초|일|도|%|km|kg|ms|cm|gb|mb|hz|fps|ghz|mbps|gbps)(?![a-z])', re.I | re.ASCII)
@@ -201,26 +201,79 @@ def fractional_hours(match):
     return ' '.join(parts)
 
 
+def full_clock(match):
+    period, hours, minutes, seconds = match.groups()
+    h, m, s = int(hours), int(minutes), int(seconds)
+    if not period and re.match(r'\s*(?:남|걸|경과|소요|지났|동안|짜리|재생)', match.string[match.end():]):
+        pieces = [count(str(h), '시간')] if h else []
+        if m:
+            pieces.append(number(str(m)) + ' 분')
+        if s or not pieces:
+            pieces.append(number(str(s)) + ' 초')
+        return ' '.join(pieces)
+    if h >= 24:
+        return match[0]
+    return spoken_time(period, h, m) + f' {s}초'
+
+
+def bit_rate(match):
+    whole, _, decimal = match[1].partition('.')
+    value = number(whole) + (' 점 ' + digit_sequence(decimal) if decimal else '')
+    return '초당 ' + value + ' ' + {'K': '킬로', 'M': '메가', 'G': '기가'}[match[2]] + '비트'
+
+
+def date_range(match):
+    month, day, month2, day2 = map(int, match.groups())
+    try:
+        date(2000, month, day)
+        date(2000, month2, day2)
+    except ValueError:
+        return match[0]
+    return f'{month}월 {day}일부터 {month2}월 {day2}일까지'
+
+
+def equation(match):
+    left, right, result = map(number, match.groups())
+    suffix = '은 ' if (ord(right[-1]) - 0xAC00) % 28 else '는 '
+    return left + ' 더하기 ' + right + suffix + result
+
+
+def signed_stat(match):
+    name, sign, whole, decimal, percent = match.groups()
+    value = number(whole) + (' 점 ' + digit_sequence(decimal) if decimal else '')
+    return name + (' 플러스 ' if sign == '+' else ' 마이너스 ') + value + (' 퍼센트' if percent else '')
+
+
 def contextual_numbers(text):
+    part = r'(\d{1,2})(?:/|월\s*)(\d{1,2})일?'
+    text = re.sub(rf'(?<![\d/]){part}{RANGE_SEPARATOR}{part}(?![\d/])(?:\s*까지)?', date_range, text)
     # 날짜·전적·분수는 같은 슬래시를 쓰므로 용도가 드러나는 경우만 바꿉니다.
-    text = re.sub(r'(?<![\d/])(\d{1,2})/(\d{1,2})(?=에|부터|까지|\s*(?:일정|약속|출시|생일))',
+    text = re.sub(r'(?<![\d/])(\d{1,2})/(\d{1,2})(?:일|(?=에|부터|까지|\s*(?:일정|약속|출시|생일)))',
                   short_date, text)
-    text = re.sub(r'(전적|KDA)\s*(\d{1,3})/(\d{1,3})/(\d{1,3})(?![\d/])',
+    text = re.sub(r'(전적|KDA)\s*[:：]?\s*(\d{1,3})\s*/\s*(\d{1,3})\s*/\s*(\d{1,3})(?![\d/])',
                   r'\1 \2킬 \3데스 \4어시', text, flags=re.I)
     text = re.sub(r'(체력|마나|HP|MP)\s*(\d{1,6})/(\d{1,6})(?![\d/])',
                   lambda m: f'{m[1]} {number(m[3])} 중 {number(m[2])}', text, flags=re.I)
     text = re.sub(r'(?<![\d/])(\d{1,4})/([1-9]\d{0,3})(?=\s*(?:가격|확률|배|분량|만큼))',
                   lambda m: number(m[2]) + '분의 ' + number(m[1]), text)
     text = re.sub(r'(?<![\d.,])(\d{1,3})\.(\d{1,2})\s*시간', fractional_hours, text)
-    text = re.sub(r'(?<![\d:])(?:(오전|오후)\s*)?([01]?\d|2[0-3]):([0-5]\d):([0-5]\d)(?![\d:])',
-                  lambda m: spoken_time(m[1], int(m[2]), int(m[3])) + f' {int(m[4])}초', text)
+    text = re.sub(r'(?<![\d:])(?:(오전|오후)\s*)?(\d{1,2}):([0-5]\d):([0-5]\d)(?![\d:])',
+                  full_clock, text)
+    text = re.sub(r'(?<![\d.])(\d+(?:\.\d+)?)\s*([KMG])b/s(?![a-zA-Z])',
+                  bit_rate, text)
     text = re.sub(r'(?<![\d.])(\d+(?:\.\d+)?)\s*([KMG]B)/s(?![a-zA-Z])', r'초당 \1\2', text)
-    text = re.sub(r'(버전|패치|(?<![a-z])v)\s*(\d{1,4}(?:\.\d{1,4}){1,3})(?![\d.])',
+    text = re.sub(r'(버전|패치|(?<![a-z])v)\s*(\d{1,4}(?:\.\d{1,4}){1,3})(?!\d|\.\d)',
                   lambda m: ('버전' if m[1].lower() == 'v' else m[1]) + ' ' +
                   ' 점 '.join(number(v) for v in m[2].split('.')), text, flags=re.I)
-    text = re.sub(r'(공속|공격력|방어력|체력|이속|치명타|데미지|대미지)\s*([+-])\s*(\d{1,6})(?![\d.])(%?)',
-                  lambda m: m[1] + (' 플러스 ' if m[2] == '+' else ' 마이너스 ') +
-                  number(m[3]) + (' 퍼센트' if m[4] else ''), text)
+    text = re.sub(r'(공속|공격력|방어력|체력|이속|치명타|데미지|대미지)\s*([+-])\s*'
+                  r'(\d{1,6})(?:\.(\d{1,4}))?(?!\d|\.\d)(%?)', signed_stat, text)
+    text = re.sub(r'(?<![\d.])([1-9]\d{0,3})\s*분의\s*(\d{1,4})(?!\d|\.\d)',
+                  lambda m: number(m[1]) + '분의 ' + number(m[2]), text)
+    text = re.sub(r'(?<![\d.+])\+(\d{1,3})\s*강', r'플러스 \1강', text)
+    text = re.sub(r'(?<![\d.+])(\d{1,5})\s*\+\s*(\d{1,5})\s*=\s*(\d{1,5})(?!\d|\.\d)',
+                  equation, text)
+    text = re.sub(r'(?<![\d:])(\d{1,3})\s*:\s*(\d{1,3})(?=\s*(?:화면|비율|모니터|해상도))',
+                  lambda m: number(m[1]) + ' 대 ' + number(m[2]), text)
     return re.sub(r'(?<![\d.+])(\d{1,5})\s*\+\s*(\d{1,5})(?![\d.+%])',
                   lambda m: number(m[1]) + ' 더하기 ' + number(m[2]), text)
 
@@ -244,6 +297,7 @@ def pronounce(text: str) -> str:
     text = TIME_RANGE.sub(r'\1부터 \2까지', text)
     text = MONEY_RANGE.sub(money_range, text)
     text = UNIT_RANGE.sub(unit_range, text)
+    text = re.sub(r'(?<=\d)일까지\s*까지', '일까지', text)
     text = RANGE.sub(spoken_range, text)
     text = re.sub(r'(?<![\d.,])(\d{1,8})\s*만\s*(\d)\s*천\s*원',
                   lambda m: number(str(int(m[1]) * 10000)) + ' ' + number(m[2] + '000') + ' 원', text)

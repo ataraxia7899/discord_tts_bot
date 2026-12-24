@@ -59,6 +59,8 @@ class PlaybackState:
     channel_id: int | None = None
     text_channel: discord.abc.Messageable | None = None
     last_warning: float = -60
+    last_end: float | None = None
+    last_packet_end: float | None = None
     last_speaker: int | None = None
     last_time: float = 0
     idle_timer: asyncio.TimerHandle | None = None
@@ -181,11 +183,18 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
         await _wait_for_playback(finished, source)
         if speech.opus is None:
             speech.onset = source.onset
+        if source.last_packet and isinstance(speech.trace, PlaybackTrace):
+            trace.packet_end = source.last_packet + .020
+            if speech.sound_end is not None and source.clock.count:
+                index = int(speech.sound_end / .020)
+                starts = source.clock.start_times
+                if index < len(starts):
+                    trace.sound_at = starts[index] + speech.sound_end - index * .020
         success = (speech.complete and source.first_packet is not None
                    and source.finished and voice_client.is_connected())
         if success and speech.opus is None and source.recording:
             audio_cache.put(speech.key, source.recording, opus=True, guild_id=speech.guild_id,
-                            message_id=speech.message_id, onset=speech.onset)
+                            message_id=speech.message_id, onset=speech.onset, sound_end=speech.sound_end)
         elif speech.opus is None and source.exit_code and source.exit_code > 0:
             audio_cache.discard(speech.key)
         return success
@@ -230,6 +239,7 @@ def start_next_generation(guild_id: int, state: PlaybackState, config: Config) -
     state.generation = Speech(guild_id, get_tts_engine(guild_id, config), text,
                               message_id=item.message_id, received=item.created)
     state.generation.trace.mode = item.mode
+    state.generation.trace.edge.on_wait = lambda: _warn(state, "음성 서비스 요청 제한으로 잠시 대기 중이에요.")
 
 
 async def _connect(state: PlaybackState):
@@ -266,36 +276,40 @@ async def _warn(state: PlaybackState, message: str) -> None:
     state.last_warning = time.monotonic()
     try:
         await state.text_channel.send(message, delete_after=8)
-    except discord.HTTPException as error:
-        logger.warning("음성 오류 안내 실패: %s", error.status)
+    except Exception as error:
+        logger.warning("음성 오류 안내 실패: %s", type(error).__name__)
 
 
 @asynccontextmanager
 async def _encoder_slot(state: PlaybackState):
     """다른 서버의 긴 재생을 기다리던 문장이 바뀌면 즉시 다음 준비로 넘어갑니다."""
-    if not FFMPEG_SLOT.locked():
-        async with FFMPEG_SLOT:
-            yield
-        return
-    waiter = state.slot_waiter = asyncio.create_task(FFMPEG_SLOT.acquire())
+    semaphore = FFMPEG_SLOT
+    waiter = state.slot_waiter = asyncio.create_task(semaphore.acquire())
+    released = False
+
+    def release():
+        nonlocal released
+        if not released and waiter.done() and not waiter.cancelled() and waiter.exception() is None:
+            released = True
+            semaphore.release()
+
     try:
         try:
             await waiter
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
-            # 대기 중인 문장이 폐기됐습니다. 호출자가 동일성을 다시 확인합니다.
+            # 대기 중 문장이 바뀌었으므로 호출자가 동일성을 다시 확인합니다.
         finally:
             state.slot_waiter = None
-        yield
+        yield release
     finally:
-        # 획득 직후 작업이 취소돼도 슬롯을 돌려줍니다.
-        if waiter.done() and not waiter.cancelled() and waiter.exception() is None:
-            FFMPEG_SLOT.release()
+        release()
 
 
 async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                         config: Config, state: PlaybackState) -> None:
+    issue = None
     try:
         if state.joining:
             start_next_generation(guild_id, state, config)
@@ -308,10 +322,9 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
             if not any(not m.bot for m in voice_client.channel.members):
                 await voice_client.disconnect(force=True)
                 return
-        issue = None
         while state.generation or state.pending or state.queue:
             if not await _wait_connected(voice_client, state):
-                await _warn(state, "음성 연결이 끊어졌어요. 다음 메시지에서 다시 연결합니다.")
+                issue = "음성 연결이 끊어졌어요. 다음 메시지에서 다시 연결합니다."
                 break
             start_next_generation(guild_id, state, config)
             current = state.generation
@@ -322,36 +335,28 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
             await current.ready.wait()
             if state.generation is not current:
                 continue
-            # 짧은 연속 발화가 밀렸을 때만 수신 완료에 작은 여유를 줍니다.
-            # 첫 문장과 마지막 문장은 즉시 시작하고, 느린 수신은 스트리밍으로 유지합니다.
-            if (current.trace.mode == '연속' and state.queue and not current.task.done()
-                    and current.short_text and current.first_audio):
-                remaining = current.short_budget - (time.perf_counter() - current.first_audio)
-                if remaining > 0:
-                    started = time.perf_counter()
-                    await asyncio.wait({current.task}, timeout=remaining)
-                    if state.generation is not current:
-                        continue
-                    current.trace.finish_wait = time.perf_counter() - started
             if not current.size:
                 metrics.observe(current, None)
                 state.generation = state.pending = None
                 await _warn(state, "음성을 생성하지 못했어요. 잠시 후 다시 시도해주세요.")
                 continue
             if not await _wait_connected(voice_client, state):
-                await _warn(state, "음성 연결이 끊어졌어요. 다음 메시지에서 다시 연결합니다.")
+                issue = "음성 연결이 끊어졌어요. 다음 메시지에서 다시 연결합니다."
                 break
             if state.generation is not current:
                 continue
             current.refresh_opus()
             slot_at = time.perf_counter()
-            async with _encoder_slot(state) if current.opus is None else nullcontext():
+            async with _encoder_slot(state) if current.opus is None else nullcontext() as release:
                 if current.opus is None:
                     current.trace.slot = time.perf_counter() - slot_at
+                    loop = asyncio.get_running_loop()
+                    current.on_encoded = lambda done=release: loop.call_soon_threadsafe(done)
                 # 수정·삭제와 강제 이동은 인코더를 기다리는 동안에도 일어날 수 있습니다.
                 if state.generation is not current:
                     continue
                 if not _in_channel(voice_client, state):
+                    issue = "음성 채널 연결이 변경되어 재생을 중단했어요."
                     break
                 if state.text_channel:
                     issue = connection_issue(state.text_channel, voice_client.channel)
@@ -373,7 +378,11 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                         prefetch(current.task)
                     else:
                         current.task.add_done_callback(prefetch)
+                    current.trace.prior_sound = state.last_end
+                    current.trace.prior_packet = state.last_packet_end
                     success = await play_audio(voice_client, current)
+                    state.last_end = current.trace.sound_at if success else None
+                    state.last_packet_end = current.trace.packet_end if success else None
                 finally:
                     state.playing = state.playing_client = None
                     await current.close()
@@ -383,17 +392,22 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                 state.last_speaker = None
                 reason = "음성 재생이 중단됐어요." if current.complete else "음성 수신이 중단됐어요."
                 await _warn(state, reason + " 다음 메시지부터 다시 시도합니다.")
-        if issue:
-            await _warn(state, issue)
     except Exception as error:
         logger.error("TTS 연결 또는 재생 실패: guild_id=%s, error=%s", guild_id, type(error).__name__)
-        await _warn(state, "음성 채널에 연결하거나 재생하지 못했어요. 채널 권한과 연결을 확인해주세요.")
+        issue = "음성 채널에 연결하거나 재생하지 못했어요. 채널 권한과 연결을 확인해주세요."
     finally:
-        if state.generation is not None:
-            await state.generation.close()
-        state.generation = state.pending = state.joining = None
-        state.queue.clear()
-        state.worker = None
+        # 외부 I/O를 기다리기 전에 기존 작업만 분리합니다. 이후 새 작업은 건드리지 않습니다.
+        if state.worker is asyncio.current_task():
+            old = state.generation
+            state.generation = state.pending = state.joining = None
+            state.queue.clear()
+            state.worker = None
+            if issue:
+                state.last_speaker = state.last_end = state.last_packet_end = None
+            if old is not None:
+                await old.close()
+    if issue:
+        await _warn(state, issue)
 
 
 async def _clear_playback_locked(state: PlaybackState, voice_client) -> int:
@@ -404,6 +418,7 @@ async def _clear_playback_locked(state: PlaybackState, voice_client) -> int:
         await asyncio.gather(state.worker, return_exceptions=True)
         state.worker = None
     state.joining = state.last_speaker = None
+    state.last_end = state.last_packet_end = None
     if voice_client and (voice_client.is_playing() or voice_client.is_paused()):
         voice_client.stop()
     return cleared
@@ -456,8 +471,8 @@ def register_message_handler(bot) -> None:
         embed = discord.Embed(title=reason, description=description, color=discord.Color.orange())
         try:
             await message.channel.send(embed=embed, delete_after=5)
-        except discord.HTTPException as error:
-            logger.warning("TTS 안내 전송 실패: %s", error.status)
+        except Exception as error:
+            logger.warning("TTS 안내 전송 실패: %s", type(error).__name__)
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
@@ -491,10 +506,23 @@ def register_message_handler(bot) -> None:
             if getattr(message.author.voice, 'channel', None) != channel:
                 return
             client = message.guild.voice_client
+            # 복구가 끝나기 전에 새 항목을 종료 중인 재생 작업에 붙이지 않습니다.
+            if (client and state.worker and not state.joining and not client.is_connected()
+                    and state.channel_id == channel.id):
+                await _wait_connected(client, state)
+                client = message.guild.voice_client
+                if (getattr(message.author.voice, 'channel', None) != channel
+                        or connection_issue(message.channel, channel)):
+                    return
+                if client and not client.is_connected() and not state.joining:
+                    await _clear_playback_locked(state, client)
             if client and not state.worker and not client.is_connected():
                 await _clear_playback_locked(state, client)
                 await client.disconnect(force=True)
-                client = None
+                replacement = message.guild.voice_client
+                client = replacement if replacement is not client else None
+                if getattr(message.author.voice, 'channel', None) != channel or connection_issue(message.channel, channel):
+                    return
             occupied = state.joining or (client and client.channel)
             if occupied and occupied != channel:
                 notice = ("🚫 다른 채널 사용 중", "이미 다른 음성 채널에 접속 중입니다.")
@@ -553,6 +581,13 @@ def register_message_handler(bot) -> None:
             if state.worker and (not _in_channel(client, state)
                                  or connection_issue(state.text_channel, client.channel)):
                 await _clear_playback_locked(state, client)
+
+    def new_session():
+        nonlocal disconnected_at, resumes
+        disconnected_at = None
+        resumes = 0
+
+    bot.reset_gateway_stats = new_session
 
     @bot.event
     async def on_disconnect():

@@ -14,6 +14,8 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.engine = edge.EdgeTTSEngine()
         self.enterContext(patch.object(edge, '_cooldown_until', 0.0))
+        self.enterContext(patch.object(edge, '_empty_streak', 0))
+        self.enterContext(patch.object(edge, '_outage_count', 0))
         self.enterContext(patch.object(edge, '_generation_semaphore', asyncio.Semaphore(1)))
         self.addCleanup(audio_cache.close)
 
@@ -53,6 +55,36 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(edge._cooldown_until - asyncio.get_running_loop().time(), 28)
         self.assertFalse(edge._generation_semaphore.locked())
 
+    async def test_shared_wait_counts_against_deadline_and_warns(self):
+        edge._cooldown_until = asyncio.get_running_loop().time() + 30
+        with patch.object(edge, 'FIRST_AUDIO_BUDGET', .06), patch.object(self.engine, '_chunks') as stream:
+            speech = Speech(1, self.engine, '대기')
+            speech.trace.edge.on_wait = AsyncMock()
+            await asyncio.wait_for(speech.task, 1)
+            stream.assert_not_called()
+            speech.trace.edge.on_wait.assert_awaited_once()
+            self.assertFalse(speech.complete)
+            self.assertIn('FirstAudioDeadline', speech.trace.edge.errors)
+            self.assertGreater(edge._cooldown_until, asyncio.get_running_loop().time())
+
+    async def test_repeated_empty_requests_back_off(self):
+        async def empty(text):
+            if False:
+                yield
+
+        with patch.object(edge, 'MAX_RETRIES', 0), patch.object(self.engine, '_chunks', empty):
+            for _ in range(2):
+                with self.assertRaises(edge.NoAudioReceived):
+                    await self.engine.stream('테스트', self.fail)
+        self.assertGreater(edge._cooldown_until, asyncio.get_running_loop().time())
+
+    async def test_old_buffer_does_not_delay_new_session(self):
+        self.engine.startup_buffer = .6
+        self.engine.buffer_at = -60
+        speech = Speech(1, self.engine, '휴식')
+        self.assertEqual(speech._buffer, 0)
+        await speech.close()
+
     async def test_first_audio_deadline_does_not_cut_off_live_speech(self):
         async def chunks(text):
             yield {'type': 'audio', 'data': b'1'}
@@ -75,18 +107,15 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             await self.engine.stream('다음', lambda data: self.assertEqual(data, b'ok'))
             self.assertEqual(wait.await_count, 3)
 
-    async def test_short_budget_is_bounded(self):
-        async def stream(text, receive):
-            receive(b'words')
-            await asyncio.sleep(.19)
-
-        with patch.object(self.engine, 'stream', stream):
-            first = Speech(1, self.engine, '앞')
-            await first.task
-            second = Speech(1, self.engine, '뒤')
-            self.assertEqual(first.short_budget, .15)
-            self.assertTrue(.2 <= second.short_budget <= .3)
-            await second.close()
+    async def test_complete_tail_record_is_required(self):
+        from src.tts.streaming import last_sound
+        lines = b''.join((f'frame:{i} pts:{i * 576} pts_time:0\n'
+                          f'lavfi.astats.Overall.Peak_level={-18 if i in (3, 20) else -95}\n').encode()
+                         for i in range(36))
+        self.assertAlmostEqual(last_sound(lines, 44), .5105)
+        for broken in (lines[:-1], lines[:300], lines.replace(b'frame:9 ', b'frame:10 '),
+                       lines.replace(b'-95', b'nan'), lines.replace(b'-95', b'-10')):
+            self.assertIsNone(last_sound(broken, 44))
 
     async def test_connection_timing(self):
         info = edge.EdgeTiming()
@@ -143,6 +172,13 @@ class DiagnosticsTests(unittest.TestCase):
         with patch.object(resources.Path, 'read_text', side_effect=PermissionError()), \
              patch.object(resources, 'resource', fake), patch.object(resources.sys, 'platform', 'linux'):
             self.assertEqual(resources.peak_rss(), '1.0 MiB')
+
+    def test_server_revision_only_accepts_hex(self):
+        import bot
+        with patch.dict('os.environ', {'GITHUB_SHA': '1234567890fedcba'}):
+            self.assertEqual(bot.revision(), '커밋 1234567890')
+        with patch.dict('os.environ', {'GITHUB_SHA': 'invalid-secret-token'}, clear=True):
+            self.assertNotIn('invalid-secret-token', bot.revision())
 
     def test_packet_window(self):
         clock = PacketClock()
