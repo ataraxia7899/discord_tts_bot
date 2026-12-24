@@ -321,13 +321,15 @@ def remove_code_blocks(text: str) -> str:
 def remove_markdown(text: str) -> str:
     """마크다운 장식 문자를 제거합니다."""
     # 마크다운을 지울 때 범위와 양쪽 숫자를 붙이지 않습니다.
-    text = re.sub(r'(?<=[\d천만원시일분초도%a-zA-Z℃])(\s*)~(?=\s*-?\d)', r'\1∼', text)
+    text = re.sub(r'(?<=[\d천만원시일분초도%a-zA-Z℃])(\s*)~(?=\s*(?:오전\s*|오후\s*)?-?\d)', r'\1∼', text)
     text = re.sub(r'(?<=\d)[*_~\\]+(?=\d)', ' ', text)
     return MARKDOWN_PATTERN.sub('', text)
 
 
 def process_special_chars(text: str) -> str:
-    text = re.sub(r'([?!])\1+', r'\1', text.strip())
+    # 문장부호 앞의 공백은 정리하되 물음/감탄 억양은 구분합니다.
+    text = re.sub(r'(?<=\w)\s+(?=[?!])', '', text.strip())
+    text = re.sub(r'([?!])\1+', r'\1', text)
     if re.fullmatch(r'[?!]+', text):
         return ' '.join(SPECIAL_CHARS[c] for c in text)
     return text.replace('^^', SPECIAL_CHARS['^^'])
