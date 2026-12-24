@@ -24,7 +24,6 @@ FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
 PLAYBACK_IDLE_TIMEOUT = 60.0
 FFMPEG_SLOT = asyncio.Semaphore(1)
 NAME_INTERVAL = 10.0
-SHORT_FINISH_BUDGET = 0.15
 IDLE_TIMEOUT = 300
 
 
@@ -55,6 +54,7 @@ class PlaybackState:
     pending: Utterance | None = None
     generation: Speech | None = None
     playing: Speech | None = None
+    playing_client: discord.VoiceClient | None = None
     joining: discord.VoiceChannel | None = None
     channel_id: int | None = None
     text_channel: discord.abc.Messageable | None = None
@@ -181,16 +181,17 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
         await _wait_for_playback(finished, source)
         if speech.opus is None:
             speech.onset = source.onset
-        if (speech.opus is None and speech.complete and source.finished
-                and source.recording):
+        success = (speech.complete and source.first_packet is not None
+                   and source.finished and voice_client.is_connected())
+        if success and speech.opus is None and source.recording:
             audio_cache.put(speech.key, source.recording, opus=True, guild_id=speech.guild_id,
                             message_id=speech.message_id, onset=speech.onset)
-        success = speech.complete and source.first_packet is not None and (
-            speech.opus is not None or source.finished)
+        elif speech.opus is None and source.exit_code and source.exit_code > 0:
+            audio_cache.discard(speech.key)
         return success
     except Exception as error:
         logger.error("TTS 재생 실패: %s", type(error).__name__)
-        if speech.cache_hit:
+        if speech.cache_hit or isinstance(error, discord.FFmpegProcessError):
             audio_cache.discard(speech.key)
         success = False
         return False
@@ -252,7 +253,10 @@ def _in_channel(client, state: PlaybackState) -> bool:
 async def _wait_connected(client, state: PlaybackState) -> bool:
     """일시적인 음성 연결 손실에는 discord.py의 자동 복구를 잠시 기다립니다."""
     if not client.is_connected():
+        start = time.perf_counter()
         await asyncio.to_thread(client.wait_until_connected, 3.0)
+        logger.info("음성 연결 복구=%s 대기(ms)=%d", _in_channel(client, state),
+                    round((time.perf_counter() - start) * 1000))
     return _in_channel(client, state)
 
 
@@ -321,8 +325,8 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
             # 짧은 연속 발화가 밀렸을 때만 수신 완료에 작은 여유를 줍니다.
             # 첫 문장과 마지막 문장은 즉시 시작하고, 느린 수신은 스트리밍으로 유지합니다.
             if (current.trace.mode == '연속' and state.queue and not current.task.done()
-                    and len(state.pending.text) <= 8 and current.first_audio):
-                remaining = SHORT_FINISH_BUDGET - (time.perf_counter() - current.first_audio)
+                    and current.short_text and current.first_audio):
+                remaining = current.short_budget - (time.perf_counter() - current.first_audio)
                 if remaining > 0:
                     started = time.perf_counter()
                     await asyncio.wait({current.task}, timeout=remaining)
@@ -359,6 +363,7 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                 state.last_time = item.created
                 state.generation = state.pending = None
                 state.playing = current
+                state.playing_client = voice_client
                 try:
                     def prefetch(_, speech=current):
                         if state.playing is speech and _in_channel(voice_client, state):
@@ -370,7 +375,7 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
                         current.task.add_done_callback(prefetch)
                     success = await play_audio(voice_client, current)
                 finally:
-                    state.playing = None
+                    state.playing = state.playing_client = None
                     await current.close()
             if success is False:
                 if state.last_speaker is not None and state.pending and state.pending.author_id == state.last_speaker:
@@ -437,6 +442,8 @@ def enqueue_tts(guild_id: int, text: Utterance | str, voice_client, config: Conf
 def register_message_handler(bot) -> None:
     config = Config()
     notices = {}
+    disconnected_at = None
+    resumes = 0
 
     async def notify(message, reason, description):
         key = (message.guild.id, message.channel.id, reason, description)
@@ -521,6 +528,10 @@ def register_message_handler(bot) -> None:
             else:
                 text = named_text = None
             state.revise(lambda item: item.message_id in message_ids, text, named_text)
+            # 수정된 미리 읽기 항목도 앞 음성 재생 중 바로 준비합니다.
+            if (state.playing and state.playing.task.done() and _in_channel(state.playing_client, state)
+                    and state.text_channel and not connection_issue(state.text_channel, state.playing_client.channel)):
+                start_next_generation(guild_id, state, config)
 
     async def check_audience(guild):
         state = playback_states.get(guild.id)
@@ -544,7 +555,18 @@ def register_message_handler(bot) -> None:
                 await _clear_playback_locked(state, client)
 
     @bot.event
+    async def on_disconnect():
+        nonlocal disconnected_at
+        if disconnected_at is None:
+            disconnected_at = time.monotonic()
+
+    @bot.event
     async def on_resumed():
+        nonlocal resumes, disconnected_at
+        resumes += 1
+        elapsed = round((time.monotonic() - disconnected_at) * 1000) if disconnected_at is not None else '-'
+        disconnected_at = None
+        logger.info("Gateway 세션 복구 누적=%d 복구시간(ms)=%s", resumes, elapsed)
         for guild in bot.guilds:
             await check_audience(guild)
 

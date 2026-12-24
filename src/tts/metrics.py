@@ -1,16 +1,16 @@
 """본문·사용자 식별자를 제외한 건별 재생 정보와 제한된 집계값을 기록합니다."""
 import asyncio
-from dataclasses import dataclass
-from collections import deque
+from dataclasses import dataclass, field
+from collections import Counter, deque
+from statistics import median
 from math import ceil
 from pathlib import Path
 import logging
 import time
 
-try:
-    import resource
-except ImportError:  # Windows
-    resource = None
+from .edge_tts_engine import EdgeTiming
+from .audio_cache import audio_cache
+from .resources import Memory, counters, cpu_info, limit_bytes, mib, peak_rss, resource
 
 logger = logging.getLogger(__name__)
 
@@ -28,21 +28,8 @@ def memory_usage(peak=False) -> int | None:
     return None
 
 
-def mib(value):
-    return f'{value / 2**20:.1f} MiB' if value is not None else 'N/A'
-
-
 def throttled_count() -> str:
-    for folder in ('', 'cpu', 'cpu,cpuacct', 'cpuacct,cpu'):
-        try:
-            lines = (Path('/sys/fs/cgroup') / folder / 'cpu.stat').read_text().splitlines()
-            for row in lines:
-                key, value = row.split()
-                if key == 'nr_throttled' and value.isdigit():
-                    return value
-        except (OSError, ValueError):
-            continue
-    return 'N/A'
+    return cpu_info()[1]
 
 
 def cpu_time():
@@ -54,16 +41,6 @@ def cpu_time():
     return seconds
 
 
-def peak_rss():
-    try:
-        for line in Path('/proc/self/status').read_text().splitlines():
-            if line.startswith('VmHWM:'):
-                return f'{int(line.split()[1]) / 1024:.1f} MiB'
-    except (OSError, ValueError, IndexError):
-        pass
-    return 'N/A'
-
-
 def ms(value):
     return '-' if value is None else str(round(value * 1000))
 
@@ -72,13 +49,16 @@ def ms(value):
 class PlaybackTrace:
     mode: str = '일반'
     trim_tail: bool = False
+    opus_oversize: bool = False
     join: float = 0.0
     previous: float = 0.0
     slot: float = 0.0
     finish_wait: float = 0.0
     lag: float = 0.0
     request: float | None = None
+    edge: EdgeTiming = field(default_factory=EdgeTiming)
     memory_sample: int = 0
+    memory_parts: Memory | None = None
     cpu_start: float | None = None
     play_start: float | None = None
 
@@ -96,7 +76,10 @@ class PlaybackTrace:
         now = self._loop.time()
         self.lag = max(self.lag, now - self._next)
         if now >= self._sample_at:
-            self.memory_sample = max(self.memory_sample, memory_usage() or 0)
+            usage = memory_usage() or 0
+            if usage > self.memory_sample:
+                self.memory_sample = usage
+                self.memory_parts = Memory.sample(usage)
             self._sample_at = now + 1
         self._next = now + 0.1
         self._timer = self._loop.call_at(self._next, self._tick)
@@ -125,10 +108,21 @@ def log_item(sequence, speech, first_packet, clock):
     elapsed = time.perf_counter() - trace.play_start if trace.play_start is not None else None
     usage = f'{ms(cpu)}ms({100 * cpu / elapsed:.1f}%)' if elapsed else '-'
     cache = 'Opus' if speech.opus is not None else 'MP3' if speech.cache_hit else '없음'
+    edge = trace.edge
+    delay = first_packet - speech.received if first_packet is not None else None
+    onset = sound_delay(speech, clock) if delay is not None else None
+    if (delay is not None and delay < 1.5 and not edge.errors and not edge.cooldown
+            and trace.lag < .06 and clock and not clock.late):
+        logger.info("TTS #%d %s 성공 캐시=%s 첫패킷=%s 발음추정=%s Edge첫수신=%s CPU=%s",
+                    sequence, trace.mode, cache, ms(delay), ms(onset),
+                    ms(first - request if first and request else None), usage)
+        return
     logger.info(
         'TTS #%d %s %s 캐시=%s 끝무음검사=%s (ms) 합성전=%s 요청전=%s Edge첫수신=%s 버퍼=%s 짧은말대기=%s '
         '입장=%s 앞문장잔여=%s FFmpeg대기=%s 인코딩=%s 첫패킷=%s 발음추정=%s '
-        '재생구간=%s 지연횟수=%d 첫지연위치=%s 최대간격=%s 최대위치=%s 루프지연=%s CPU=%s',
+        '재생구간=%s 지연횟수=%d 첫지연위치=%s 최대간격=%s 최대위치=%s 루프지연=%s CPU=%s '
+        '초기300ms지연=%d 초기최대간격=%s 시도=%d 오류=%s 재시도대기=%s 공통대기=%s '
+        'DNS=%s 연결(DNS포함)=%s 연결후첫수신=%s',
         sequence, trace.mode, '성공' if first_packet is not None else '실패', cache,
         '적용' if trace.trim_tail else '생략',
         ms(speech.started - speech.received), ms(request - speech.started if request else None),
@@ -137,10 +131,13 @@ def log_item(sequence, speech, first_packet, clock):
         ms(trace.finish_wait), ms(trace.join), ms(trace.previous), ms(trace.slot),
         ms(first_packet - speech.encoder_started if first_packet and speech.encoder_started else None),
         ms(first_packet - speech.received if first_packet else None),
-        ms(sound_delay(speech, clock) if first_packet else None),
+        ms(onset),
         ms(elapsed), clock.late if clock else 0, ms(clock.first_late if clock else None),
         ms(clock.max_gap if clock else None),
-        ms(clock.worst_at if clock else None), ms(trace.lag), usage,
+        ms(clock.worst_at if clock else None), ms(trace.lag), usage, clock.early_late if clock else 0,
+        ms(clock.early_gap if clock else None), edge.attempts, ','.join(edge.errors) or '-',
+        ms(edge.backoff), ms(edge.cooldown), ms(edge.dns), ms(edge.connect),
+        ms(first - edge.connected_at if first and edge.connected_at else None),
     )
 
 
@@ -148,10 +145,25 @@ def mean_ms(values) -> str:
     return f'{1000 * sum(values) / len(values):.0f}' if values else 'N/A'
 
 
+def distribution(values):
+    if not values:
+        return 'N/A'
+    samples = sorted(values)
+    return '/'.join((mean_ms(samples), ms(median(samples)), ms(samples[ceil(.95 * len(samples)) - 1]),
+                     ms(samples[-1])))
+
+
 class PlaybackMetrics:
     def __init__(self):
         self.total = self.hits = self.opus = self.failed = 0
-        self.late = 0
+        self.late = self.early_late = 0
+        self.errors = Counter()
+        self.retries = self.recovered = 0
+        self.onsets = deque(maxlen=128)
+        self.normal = deque(maxlen=128)
+        self.retried = deque(maxlen=128)
+        self.peak_parts = Memory(None, None, None)
+        self.baseline = None
         self.max_gap = 0.0
         self.wait = deque(maxlen=128)
         self.generation = deque(maxlen=128)
@@ -165,19 +177,37 @@ class PlaybackMetrics:
     def observe(self, speech, first_packet: float | None, clock=None) -> None:
         if clock is not None:
             self.late += clock.late
+            self.early_late += clock.early_late
             self.max_gap = max(self.max_gap, clock.max_gap)
         self.total += 1
+        edge = speech.trace.edge if isinstance(speech.trace, PlaybackTrace) else EdgeTiming()
+        self.retries += max(0, edge.attempts - 1)
+        self.errors.update(edge.errors)
         if isinstance(speech.trace, PlaybackTrace):
             log_item(self.total, speech, first_packet, clock)
-            self.memory_peak = max(self.memory_peak, speech.trace.memory_sample)
+            if speech.trace.opus_oversize:
+                audio_cache.stats["opus_oversize"] += 1
+            if speech.trace.memory_sample > self.memory_peak:
+                self.peak_parts = speech.trace.memory_parts or Memory(None, None, None)
+                self.memory_peak = speech.trace.memory_sample
         current = memory_usage()
-        if current is not None:
-            self.memory_peak = max(self.memory_peak, current)
+        if current is not None and current > self.memory_peak:
+            self.memory_peak = current
+            self.peak_parts = Memory.sample(current)
         self.hits += int(speech.cache_hit)
         self.opus += int(speech.opus is not None)
         if first_packet is None or not speech.complete:
             self.failed += 1
         else:
+            if edge.attempts > 1:
+                self.recovered += 1
+                self.retried.append(first_packet - speech.received)
+            elif not speech.cache_hit:
+                self.normal.append(first_packet - speech.received)
+            if clock and isinstance(speech.trace, PlaybackTrace):
+                onset = sound_delay(speech, clock)
+                if onset is not None:
+                    self.onsets.append(onset)
             self.wait.append(speech.started - speech.received)
             self.total_delay.append(first_packet - speech.received)
             self.by_mode[speech.trace.mode].append(first_packet - speech.received)
@@ -190,7 +220,13 @@ class PlaybackMetrics:
             self.last = now
             samples = sorted(self.total_delay)
             p95 = f'{1000 * samples[ceil(0.95 * len(samples)) - 1]:.0f}' if samples else 'N/A'
-            throttled = throttled_count()
+            cpu_limit, throttled, throttle_time = cpu_info()
+            limit = limit_bytes()
+            memory = Memory.sample(current)
+            if self.baseline is None:
+                self.baseline = current
+            trend = current - self.baseline if current is not None else None
+            audio_cache.maintain(memory.pressure(limit))
             delta = 'N/A'
             if throttled.isdigit():
                 if self.previous_throttled is not None:
@@ -211,6 +247,20 @@ class PlaybackMetrics:
                 ' '.join(f'{name} {mean_ms(values)}({len(values)}건)' for name, values in self.by_mode.items()),
                 mib(current), peak, peak_rss(), throttled, delta,
             )
+
+            logger.info(
+                '최근 평균/중앙/p95/최대(ms) 발음추정=%s 최초성공=%s 재시도후첫패킷=%s '
+                '누적 재시도=%d 복구=%d 오류=%s 초기300ms지연=%d 이후=%d 캐시통계=%s',
+                distribution(self.onsets), distribution(self.normal), distribution(self.retried),
+                self.retries, self.recovered, dict(self.errors), self.early_late,
+                self.late - self.early_late, dict(audio_cache.stats))
+            logger.info(
+                '메모리 한도=%s 시작대비=%s 현재작업량추정=%s 최대표본시 익명=%s 파일=%s 작업량추정=%s '
+                '자식최대RSS=%s OOM종료=%s CPU한도=%s 제한누적시간=%s',
+                mib(limit), mib(trend), mib(memory.working), mib(self.peak_parts.anon),
+                mib(self.peak_parts.file), mib(self.peak_parts.working), peak_rss(child=True),
+                counters('memory.events', 'memory/memory.oom_control').get('oom_kill', 'N/A'),
+                cpu_limit, throttle_time)
 
 
 metrics = PlaybackMetrics()

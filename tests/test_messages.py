@@ -187,6 +187,8 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('대기 11', self.streamed)
         await self.bot.on_raw_message_edit(NS(guild_id=11, data={'content': '수정'}, message_id=11,
                                               message=self.msg('수정', 11)))
+        await asyncio.sleep(0)
+        self.assertIn('수정', self.streamed)
         await self.bot.on_raw_message_delete(NS(guild_id=11, message_id=12))
         await self.bot.on_raw_bulk_message_delete(NS(guild_id=11, message_ids={13, 14}))
         self.release.set()
@@ -481,7 +483,11 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.started.wait(), 1)
         self.bot.guilds = [self.guild]
         self.guild.get_channel_or_thread = Mock(return_value=NS(permissions_for=lambda _: NS(view_channel=False)))
-        await self.bot.on_resumed()
+        await self.bot.on_disconnect()
+        await self.bot.on_disconnect()
+        with self.assertLogs(handler.logger, 'INFO') as logs:
+            await self.bot.on_resumed()
+        self.assertIn('세션 복구 누적=1', logs.output[0])
         self.assertIsNone(self.state.worker)
 
     async def test_speak_permission_revoked_while_playing(self):

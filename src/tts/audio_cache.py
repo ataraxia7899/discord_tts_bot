@@ -1,15 +1,17 @@
 """짧은 음성을 임시 파일 하나에 보관하는 크기 제한 LRU 캐시."""
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 import logging
 import tempfile
+import time
 from typing import BinaryIO
 from zlib import crc32
 
 logger = logging.getLogger(__name__)
 MAX_TEXT_LENGTH = 32
 MAX_ENTRIES = 64
+IDLE_SECONDS = 3600
 MAX_CLIP_BYTES = 64 * 1024
 
 
@@ -37,8 +39,29 @@ class AudioCache:
     def __init__(self):
         self._file: BinaryIO | None = None
         self._clips: OrderedDict[bytes, Clip] = OrderedDict()
+        self._access = {}
+        self.stats = Counter()
+        self.capacity = MAX_ENTRIES
+
+    def maintain(self, pressure: bool = False) -> None:
+        """최근 사용 순으로 만료합니다. 사용량이 높으면 가장 오래된 항목부터 줄입니다."""
+        cutoff = time.monotonic() - IDLE_SECONDS
+        self.capacity = max(1, self.capacity // 2) if pressure else MAX_ENTRIES
+        while self._clips:
+            key = next(iter(self._clips))
+            expired = self._access[key] <= cutoff
+            if not expired and len(self._clips) <= self.capacity:
+                break
+            self.stats['expired' if expired else 'pressure'] += 1
+            self.discard(key)
+        if pressure and self._file:
+            try:
+                self._file.truncate(max((c.offset + c.length for c in self._clips.values()), default=0))
+            except OSError:
+                self.close()
 
     def discard(self, key: bytes | None) -> None:
+        self._access.pop(key, None)
         clip = self._clips.pop(key, None)
         if not clip or self._file is None:
             return
@@ -75,15 +98,23 @@ class AudioCache:
     def get(self, key: bytes | None) -> bytes | None:
         clip = self._clips.get(key)
         if clip is None or self._file is None:
+            self.stats['long' if key is None else 'miss'] += 1
+            return None
+        if time.monotonic() - self._access[key] >= IDLE_SECONDS:
+            self.stats['expired'] += 1
+            self.discard(key)
             return None
         try:
             self._file.seek(clip.offset)
             data = self._file.read(clip.length)
             if len(data) == clip.length and crc32(data) == clip.checksum:
                 self._clips.move_to_end(key)
+                self._access[key] = time.monotonic()
                 return data
+            self.stats["corrupt"] += 1
             logger.warning("손상된 음성 캐시 항목을 제거합니다.")
         except OSError:
+            self.stats["io"] += 1
             logger.warning("음성 캐시 읽기 실패")
         self.discard(key)
         return None
@@ -91,16 +122,22 @@ class AudioCache:
     def put(self, key: bytes | None, data: bytes | bytearray, *, opus=False,
             guild_id: int | None = None, message_id: int | None = None,
             onset: float | None = None) -> None:
-        if key is None or not data or len(data) > MAX_CLIP_BYTES:
+        if key is None or not data:
+            return
+        if len(data) > MAX_CLIP_BYTES:
+            self.stats['oversize'] += 1
             return
         if key in self._clips and (not opus or self.has_opus(key)):
             return
         # 패킷 구조는 저장 시 한 번, 디스크 손상은 읽을 때마다 CRC로 확인합니다.
         if opus and not self._valid_packets(data):
+            self.stats["invalid"] += 1
             return
         previous = self._clips.pop(key, None)
-        if previous is None and len(self._clips) >= MAX_ENTRIES:
-            _, previous = self._clips.popitem(last=False)
+        if previous is None and len(self._clips) >= min(self.capacity, MAX_ENTRIES):
+            old, previous = self._clips.popitem(last=False)
+            self._access.pop(old)
+            self.stats['evicted'] += 1
         if previous:
             offset = previous.offset
         else:
@@ -115,13 +152,17 @@ class AudioCache:
             if previous and previous.length > len(data):
                 self._file.write(bytes(previous.length - len(data)))
             self._file.flush()
+            self._access[key] = time.monotonic()
+            self.stats["opus" if opus else "mp3"] += 1
             self._clips[key] = Clip(offset, len(data), crc32(data), opus, guild_id, message_id, onset)
         except OSError:
+            self.stats["io"] += 1
             logger.warning("음성 캐시 저장 실패")
             self.close()
 
     def close(self) -> None:
         self._clips.clear()
+        self._access.clear()
         if self._file is not None:
             try:
                 self._file.close()

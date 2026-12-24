@@ -18,7 +18,7 @@ class LeadingSilenceTests(unittest.TestCase):
     def test_only_long_leading_silence_is_shortened(self):
         # 24kHz 모노. 첫 40ms는 감지 기준보다 작은 자음을 모사합니다.
         phrase = [10] * 960 + [3000] * 2400 + [0] * 6000 + [4000] * 2400 + [0] * 2400
-        for silence_ms in (0, 10, 300):
+        for silence_ms in (0, 10, 60, 120, 300, 600):
             with self.subTest(silence_ms=silence_ms):
                 raw = array('h', [0] * (24 * silence_ms) + phrase)
                 result = subprocess.check_output([

@@ -55,12 +55,13 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(stats.failed, 1)
 
     def test_cgroup_v1_throttling_and_unavailable_counters(self):
-        with patch.object(metrics.Path, 'read_text', side_effect=[FileNotFoundError(), 'nr_throttled 17\n']):
+        with patch.object(metrics.Path, 'read_text', side_effect=[FileNotFoundError(), 'nr_throttled 17\n', '25000 100000']):
             self.assertEqual(metrics.throttled_count(), '17')
         with patch.object(metrics.Path, 'read_text', side_effect=PermissionError()):
             self.assertEqual(metrics.throttled_count(), 'N/A')
             self.assertIsNone(metrics.memory_usage())
-            self.assertEqual(metrics.peak_rss(), 'N/A')
+            with patch('src.tts.resources.resource', None):
+                self.assertEqual(metrics.peak_rss(), 'N/A')
 
 
 class ConnectionTests(unittest.IsolatedAsyncioTestCase):

@@ -72,7 +72,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transient_network_error_retries(self):
         _, delays = await self.check_retries([aiohttp.ClientConnectionError()])
-        self.assertEqual(delays, [2])
+        self.assertEqual(delays, [0.5])
 
     async def test_non_retryable_error_fails_immediately_and_removes_partial_audio(self):
         async def save(filename):

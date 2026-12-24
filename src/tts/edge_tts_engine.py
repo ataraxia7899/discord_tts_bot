@@ -3,6 +3,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import aclosing
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from time import perf_counter
 import socket
 from datetime import datetime, timezone
@@ -27,8 +28,34 @@ MAX_RETRIES = 3
 BASE_RETRY_DELAY = 2.0
 MAX_RETRY_DELAY = 30.0
 REQUEST_TIMEOUT = 60.0
+DNS_TTL = 60.0
+FIRST_AUDIO_TIMEOUT = 6.0
+FIRST_AUDIO_BUDGET = 16.0
 AUDIO_IDLE_TIMEOUT = 12.0
 OUTAGE_COOLDOWN = 15.0
+
+
+@dataclass
+class EdgeTiming:
+    attempts: int = 0
+    errors: list[str] = field(default_factory=list)
+    backoff: float = 0.0
+    cooldown: float = 0.0
+    dns: float | None = None
+    connect: float | None = None
+    connected_at: float | None = None
+
+
+request_info: ContextVar[EdgeTiming | None] = ContextVar('edge_info', default=None)
+
+
+def retry_delay(error, attempt):
+    if isinstance(error, NoAudioReceived):
+        low, spread = ((.3, .2), (.8, .4), (1.5, .5))[min(attempt, 2)]
+        return low + random.uniform(0, spread)
+    if isinstance(error, (aiohttp.ClientConnectionError, TimeoutError)):
+        return min(3, .5 * 2 ** attempt) + random.uniform(0, .25)
+    return min(MAX_RETRY_DELAY, BASE_RETRY_DELAY * 2 ** attempt) + random.uniform(0, 1)
 
 
 def retry_after_seconds(value: str | None) -> float:
@@ -49,20 +76,39 @@ def retry_after_seconds(value: str | None) -> float:
 
 
 class EdgeResolver(aiohttp.ThreadedResolver):
-    """연속 합성 중 마지막 DNS 결과만 30초간 보관합니다."""
+    """연속 합성 중 마지막 DNS 결과만 60초간 보관합니다."""
 
     cached = None
 
     async def resolve(self, host, port=0, family=socket.AF_INET):
+        info = request_info.get()
         key = host, port, family
         if self.cached:
             previous, expires, addresses = self.cached
             if key == previous and perf_counter() < expires:
+                if info:
+                    info.dns = 0.0
                 return [entry.copy() for entry in addresses]
+        start = perf_counter()
         addresses = await super().resolve(host, port, family)
+        if info:
+            info.dns = perf_counter() - start
         if addresses:
-            self.cached = key, perf_counter() + 30, [entry.copy() for entry in addresses]
+            self.cached = key, perf_counter() + DNS_TTL, [entry.copy() for entry in addresses]
         return addresses
+
+
+class TimedConnector(aiohttp.TCPConnector):
+    """DNS를 포함한 TCP/TLS 연결과 이후 첫 음성 수신을 구분합니다."""
+
+    async def connect(self, *args, **kwargs):
+        start = perf_counter()
+        connection = await super().connect(*args, **kwargs)
+        info = request_info.get()
+        if info:
+            info.connected_at = perf_counter()
+            info.connect = info.connected_at - start
+        return connection
 
 
 class EdgeTTSEngine(TTSEngine):
@@ -106,7 +152,7 @@ class EdgeTTSEngine(TTSEngine):
         if self._resolver is None:
             self._resolver = EdgeResolver()
         received = False
-        async with aiohttp.TCPConnector(resolver=self._resolver) as connector:
+        async with TimedConnector(resolver=self._resolver) as connector:
             try:
                 async for chunk in self._communicate(text, connector=connector).stream():
                     if chunk['type'] == 'audio' and chunk['data']:
@@ -121,7 +167,20 @@ class EdgeTTSEngine(TTSEngine):
             yield chunk
 
     async def _request(self, text: str, target: Path | Callable[[bytes], None]) -> None:
+        # 첫 시도부터 재시도 대기까지 제한합니다. 스트리밍 시작 후에는 기존 유휴 제한만 적용합니다.
+        async with asyncio.timeout(None) as budget:
+            try:
+                await self._attempts(text, target, budget)
+            except asyncio.CancelledError:
+                if budget.expired():
+                    info = request_info.get()
+                    if info:
+                        info.errors.append("FirstAudioDeadline")
+                raise
+
+    async def _attempts(self, text, target, budget):
         global _cooldown_until, _outage_count
+        info = request_info.get()
         started = False
         # 429와 최종 실패에는 공통 대기시간을 둡니다. 개별 연결 재시도는 슬롯 밖에서 기다립니다.
         for attempt in range(MAX_RETRIES + 1):
@@ -129,7 +188,17 @@ class EdgeTTSEngine(TTSEngine):
                 loop = asyncio.get_running_loop()
                 remaining = _cooldown_until - loop.time()
                 if remaining > 0:
-                    await asyncio.sleep(remaining)
+                    start = loop.time()
+                    try:
+                        await asyncio.sleep(remaining)
+                    finally:
+                        if info:
+                            info.cooldown += loop.time() - start
+                if not isinstance(target, Path) and budget.when() is None:
+                    budget.reschedule(loop.time() + FIRST_AUDIO_BUDGET)
+                if info:
+                    info.attempts += 1
+                    info.dns = info.connect = info.connected_at = None
                 try:
                     async with asyncio.timeout(REQUEST_TIMEOUT):
                         if isinstance(target, Path):
@@ -138,10 +207,12 @@ class EdgeTTSEngine(TTSEngine):
                                 raise NoAudioReceived("TTS returned no audio data")
                         else:
                             request_start.set(perf_counter())
-                            async with (asyncio.timeout(AUDIO_IDLE_TIMEOUT) as idle,
+                            async with (asyncio.timeout(min(FIRST_AUDIO_TIMEOUT, AUDIO_IDLE_TIMEOUT)) as idle,
                                         aclosing(self._chunks(text)) as chunks):
                                 async for chunk in chunks:
                                     if chunk["type"] == "audio" and chunk["data"]:
+                                        if not started:
+                                            budget.reschedule(None)
                                         target(chunk["data"])
                                         started = True
                                         idle.reschedule(loop.time() + AUDIO_IDLE_TIMEOUT)
@@ -152,6 +223,8 @@ class EdgeTTSEngine(TTSEngine):
                 except (aiohttp.ClientError, TimeoutError, NoAudioReceived) as error:
                     self._resolver = None
                     status = getattr(error, "status", None)
+                    if info:
+                        info.errors.append(str(status) if status else type(error).__name__)
                     retryable = (
                         status in (429, 500, 502, 503, 504)
                         or isinstance(error, (aiohttp.ClientConnectionError,
@@ -159,8 +232,7 @@ class EdgeTTSEngine(TTSEngine):
                     )
                     if not retryable:
                         raise
-                    delay = min(MAX_RETRY_DELAY, BASE_RETRY_DELAY * 2 ** attempt)
-                    delay += random.uniform(0.0, 1.0)
+                    delay = retry_delay(error, attempt)
                     if status == 429:
                         headers = getattr(error, "headers", None) or {}
                         delay = max(delay, retry_after_seconds(headers.get("Retry-After")))
@@ -169,7 +241,9 @@ class EdgeTTSEngine(TTSEngine):
                             _cooldown_until, asyncio.get_running_loop().time() + delay
                         )
                     # 전달한 음성을 처음부터 다시 재생하지 않습니다.
-                    if not started and attempt == MAX_RETRIES and status != 429:
+                    if (not started and attempt == MAX_RETRIES and status != 429
+                            and not isinstance(error, NoAudioReceived)):
+                        # 한 문장에서만 반복된 빈 응답으로 다른 서버까지 멈추지 않습니다.
                         wait = OUTAGE_COOLDOWN * (2 ** _outage_count)
                         _outage_count = min(2, _outage_count + 1)
                         _cooldown_until = max(_cooldown_until, loop.time() + wait)
@@ -180,4 +254,9 @@ class EdgeTTSEngine(TTSEngine):
                         type(error).__name__, status, delay, attempt + 1, MAX_RETRIES,
                     )
             if status != 429:
-                await asyncio.sleep(delay)
+                start = loop.time()
+                try:
+                    await asyncio.sleep(delay)
+                finally:
+                    if info:
+                        info.backoff += loop.time() - start

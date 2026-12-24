@@ -253,7 +253,7 @@ class WriterTests(unittest.TestCase):
         pieces, waits = self.run_writer(data[:100], data[100:3000], data[3000:])
         self.assertEqual(b''.join(pieces), data)
         self.assertEqual(list(map(len, pieces[:4])), [100, 2900, INITIAL_BYTES - 3000, BATCH_BYTES])
-        self.assertEqual([round(x, 3) for x in waits], [0.1] * 5)
+        self.assertEqual([round(x, 3) for x in waits], [0.06] * 10)
 
     def test_no_extra_delay_for_short_or_late_input(self):
         self.assertEqual(self.run_writer(b'first'), ([b'first'], []))
@@ -265,6 +265,6 @@ class WriterTests(unittest.TestCase):
     def test_cancellation_interrupts_wait_before_next_write(self):
         from src.tts.streaming import INITIAL_BYTES
         pieces, waits = self.run_writer(bytes(7000), cancel=True)
-        self.assertAlmostEqual(waits[0], 0.1)
+        self.assertAlmostEqual(waits[0], 0.06)
         self.assertEqual(len(waits), 1)
         self.assertEqual(pieces, [bytes(INITIAL_BYTES)])

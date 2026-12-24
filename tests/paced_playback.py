@@ -117,13 +117,14 @@ async def measure(seconds, mp3, expected=None, *, delay=None, initial=3072, engi
     return result
 
 
-async def short_burst():
+async def short_burst(profile=False):
     """실제 FIFO와 재생 스레드로 긴 끝 무음이 있는 짧은 음성 6건을 처리합니다."""
     mp3 = subprocess.check_output([
         FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 'lavfi',
         '-i', 'sine=frequency=480:sample_rate=24000:duration=0.32,adelay=250,apad=pad_dur=1.15',
         '-ac', '1', '-b:a', '48k', '-f', 'mp3', 'pipe:1',
     ], timeout=30)
+    arrivals = []
     generated = []
     starts = []
     voice = LocalVoice()
@@ -131,6 +132,12 @@ async def short_burst():
 
     async def stream(text, receive):
         generated.append(text)
+        if profile:
+            await asyncio.sleep(.9)
+            for offset in range(0, len(mp3), 720):
+                receive(mp3[offset:offset + 720])
+                await asyncio.sleep(.014)
+            return
         await asyncio.sleep(0.2)
         receive(mp3[:3072])
         await asyncio.sleep(0.04)
@@ -145,13 +152,22 @@ async def short_burst():
     items = list('가나다라마바')
     with patch.object(handler, 'get_tts_engine', return_value=engine):
         for text in items:
+            if profile and arrivals:
+                await asyncio.sleep(.85)
+            arrivals.append(perf_counter())
             assert handler.enqueue_tts(2, text, voice, None, state)
         await asyncio.wait_for(state.worker, 20)
     starts.append(len(voice.times))
     counts = [b - a for a, b in zip(starts, starts[1:])]
     print('short burst packets', counts, flush=True)
     assert generated == items and len(counts) == len(items)
-    assert counts[0] >= 75 and all(27 <= n <= 33 for n in counts[1:])
+    if profile:
+        assert all(27 <= n <= 33 or 75 <= n <= 95 for n in counts), counts
+        delays = [round(1000 * (voice.times[index] - sent))
+                  for index, sent in zip(starts, arrivals)]
+        print('profile delays_ms', delays, 'mean_ms', round(sum(delays) / len(delays)), flush=True)
+    else:
+        assert counts[0] >= 75 and all(27 <= n <= 33 for n in counts[1:])
 
 
 async def main():
@@ -161,6 +177,9 @@ async def main():
         for name in ('memory.max', 'cpu.max'):
             if (root / name).exists():
                 print(name, (root / name).read_text().strip())
+        if '--profile' in sys.argv:
+            await short_burst(profile=True)
+            return
         if '--jitter' in sys.argv:
             clip = make_clip(3)
             engine = SimpleNamespace(rate='0', pitch='0', voice='test', startup_buffer=0.0)

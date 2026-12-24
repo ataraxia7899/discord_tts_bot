@@ -12,6 +12,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -22,6 +23,23 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - name: Verify non-root Docker runtime and FFmpeg
         run: docker build -t discord-tts-bot:test .
+      - name: Compare six slow streams with the PR base at 25% CPU and 128 MiB
+        if: github.event_name == 'pull_request'
+        run: |
+          set -eo pipefail
+          mkdir -p "$RUNNER_TEMP/baseline"
+          git archive HEAD^1 src bot.py | tar -x -C "$RUNNER_TEMP/baseline"
+          profile() {
+            docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m "$@" -i discord-tts-bot:test python - --profile < tests/paced_playback.py
+          }
+          profile -v "$RUNNER_TEMP/baseline/src:/app/src:ro" -v "$RUNNER_TEMP/baseline/bot.py:/app/bot.py:ro" | tee "$RUNNER_TEMP/base.log"
+          profile | tee "$RUNNER_TEMP/current.log"
+          before=$(awk '/^profile delays_ms/ {print $NF}' "$RUNNER_TEMP/base.log")
+          after=$(awk '/^profile delays_ms/ {print $NF}' "$RUNNER_TEMP/current.log")
+          echo "mean first packet (ms) base=$before current=$after"
+          test "$before" -gt 0
+          test "$after" -gt 0
+          test "$after" -le $((before * 12 / 10 + 100))
       - name: Check 10000 offline playbacks and real-time packet pacing
         run: |
           docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - < tests/stress_playback.py &
