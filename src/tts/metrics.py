@@ -302,7 +302,7 @@ class PlaybackMetrics:
                 self.late - self.early_late, dict(audio_cache.stats))
             logger.info(
                 '메모리 한도=%s 시작대비=%s 현재작업량추정=%s 최대표본시 익명=%s 파일=%s 작업량추정=%s '
-                '자식최대RSS=%s OOM종료=%s CPU한도=%s 제한누적시간=%s',
+                '자식최대RSS=%s OOM종료=%s CPU운영기준=25%% 호스트CPU한도=%s 제한누적시간=%s',
                 mib(limit), mib(trend), mib(memory.working), mib(self.peak_parts.anon),
                 mib(self.peak_parts.file), mib(self.peak_parts.working), peak_rss(child=True),
                 counters('memory.events', 'memory/memory.oom_control').get('oom_kill', 'N/A'),

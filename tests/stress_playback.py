@@ -3,6 +3,7 @@ import asyncio
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 from bot import TTSBot
@@ -30,7 +31,10 @@ def limits():
 
 
 async def main():
-    print('128MiB / 0.25 CPU confirmed:', limits())
+    confirmed = limits()
+    print('128MiB / 0.25 CPU confirmed:', confirmed)
+    if '--require-plan' in sys.argv:
+        assert confirmed, 'CPU 25%와 메모리 128MiB 제한이 필요합니다.'
     bot = TTSBot()
     mp3 = subprocess.check_output([
         FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=480:duration=0.6',

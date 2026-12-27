@@ -68,7 +68,7 @@ def log_runtime():
             version = probe.stdout.split()[2]
     except (OSError, IndexError, subprocess.TimeoutExpired):
         pass
-    logger.info("TTS 봇 %s | Python %s | Edge %s | FFmpeg %s (%s) | CPU %s | 메모리 %s",
+    logger.info("TTS 봇 %s | Python %s | Edge %s | FFmpeg %s (%s) | CPU 운영 기준 25%% | 호스트 CPU 한도 %s | 메모리 %s",
                 revision(), platform.python_version(), edge_tts.__version__, version,
                 FFMPEG_EXECUTABLE, cpu_info()[0], mib(limit_bytes()))
 

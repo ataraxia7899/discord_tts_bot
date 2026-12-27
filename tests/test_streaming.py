@@ -219,7 +219,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WriterTests(unittest.TestCase):
-    def run_writer(self, *pieces, cancel=False, elapsed=0, short=False):
+    def run_writer(self, *pieces, cancel=False, elapsed=0, short=False, completed=False):
         from queue import SimpleQueue
         from unittest.mock import MagicMock
         from src.tts.streaming import StreamingOpusAudio
@@ -240,10 +240,11 @@ class WriterTests(unittest.TestCase):
             return cancel
 
         stopped.wait.side_effect = wait
-        source = NS(_stdin=pipe, _closed=stopped, _short=short)
-        with patch('src.tts.streaming.perf_counter', side_effect=lambda: now) as clock:
-            if elapsed:
-                clock.side_effect = [now] + [now + elapsed] * 10
+        source = NS(_stdin=pipe, _closed=stopped, _short=short,
+                    _speech=NS(complete=completed, size=sum(map(len, pieces))))
+        start = iter([now])
+        now += elapsed
+        with patch('src.tts.streaming.perf_counter', side_effect=lambda: next(start, now)):
             StreamingOpusAudio._pipe_writer(source, chunks)
         return [bytes(call.args[0]) for call in pipe.write.call_args_list], waits
 
@@ -254,6 +255,20 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(b''.join(pieces), data)
         self.assertEqual(list(map(len, pieces[:4])), [100, 2900, INITIAL_BYTES - 3000, BATCH_BYTES])
         self.assertEqual([round(x, 3) for x in waits], [0.06] * 10)
+
+    def test_completed_stream_paces_tail_on_quarter_core(self):
+        from src.tts.streaming import SHORT_CLIP_BYTES
+        raw = bytes(range(250)) * 72
+        self.assertEqual(len(raw), SHORT_CLIP_BYTES)
+        pieces, waits = self.run_writer(raw, completed=True)
+        self.assertEqual(b''.join(pieces), raw)
+        self.assertEqual(list(map(len, pieces[:3])), [3600, 360, 360])
+        self.assertEqual(max(map(len, pieces[3:])), 1440)
+        self.assertEqual([round(t, 3) for t in waits], [.06] * 12)
+        # 재생 중 뒤늦게 수신이 끝난 경우에도 남은 입력 전체를 몰아서 보내지 않습니다.
+        pieces, waits = self.run_writer(raw, completed=True, elapsed=1)
+        self.assertEqual(b''.join(pieces), raw)
+        self.assertEqual([round(t, 3) for t in waits], [.06] * 9)
 
     def test_no_extra_delay_for_short_or_late_input(self):
         self.assertEqual(self.run_writer(b'first'), ([b'first'], []))
