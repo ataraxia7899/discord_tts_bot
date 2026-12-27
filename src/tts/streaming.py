@@ -23,6 +23,9 @@ MAX_AUDIO_BYTES = 512 * 1024
 MP3_BYTES_PER_SECOND = 48000 // 8
 INITIAL_BYTES = 3600  # 0.6초
 BATCH_BYTES = 360  # 60ms
+BATCH_INTERVAL = BATCH_BYTES / MP3_BYTES_PER_SECOND
+# 0.25코어 기준. 수신 완료 후에도 한 번에 최대 240ms 분량만 인코딩합니다.
+SHORT_BATCH_BYTES = 4 * BATCH_BYTES
 SHORT_CLIP_BYTES = MP3_BYTES_PER_SECOND * 3
 
 # 첫 소리 앞의 무음만 줄입니다. 약한 첫 자음을 위해 직전 60ms까지 보존합니다.
@@ -352,7 +355,7 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
             with stdin:
                 # 첫 조각은 즉시 전달하고, 앞서 받은 데이터만 60ms 분량씩 나눕니다.
                 # 다음 전송 시각은 절대 시각으로 계산해 반복 대기의 오차를 누적하지 않습니다.
-                started = perf_counter()
+                due = perf_counter()
                 # 역순 필터는 EOF가 필요합니다. 완성된 짧은 입력은 대기 없이 보냅니다.
                 remaining = SHORT_CLIP_BYTES if self._short else INITIAL_BYTES
                 sent = 0
@@ -363,14 +366,16 @@ class StreamingOpusAudio(discord.FFmpegOpusAudio):
                         if self._closed.is_set():
                             return
                         if not remaining:
-                            due = started + (sent - INITIAL_BYTES + BATCH_BYTES) / MP3_BYTES_PER_SECOND
+                            due += BATCH_INTERVAL
                             delay = due - perf_counter()
                             if delay > 0 and self._closed.wait(delay):
                                 return
-                            # 첫 180ms의 부하를 분산한 후 완성된 짧은 입력만 끝까지 넘깁니다.
+                            # 180ms부터 짧은 입력의 끝을 미리 확인하되, 늦게 도착한
+                            # 조각까지 한꺼번에 FFmpeg로 밀어 넣지 않습니다.
                             if (speech and speech.complete and speech.size <= SHORT_CLIP_BYTES
                                     and sent >= INITIAL_BYTES + 2 * BATCH_BYTES):
-                                remaining = SHORT_CLIP_BYTES
+                                due = max(due, perf_counter())
+                                remaining = SHORT_BATCH_BYTES
                             else:
                                 remaining = BATCH_BYTES
                         size = min(remaining, len(view))

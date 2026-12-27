@@ -153,6 +153,7 @@ async def short_burst(profile=False, replay=False):
     voice.play = play
     engine = SimpleNamespace(stream=stream, rate='0', pitch='0', voice='burst')
     items = list('사아자차카' if replay else '가나다라마바')
+    cpu_start = process_time() + child_cpu()
     with patch.object(handler, 'get_tts_engine', return_value=engine):
         for i, text in enumerate(items):
             if replay and arrivals:
@@ -164,6 +165,12 @@ async def short_burst(profile=False, replay=False):
         await asyncio.wait_for(state.worker, 20)
     starts.append(len(voice.times))
     counts = [b - a for a, b in zip(starts, starts[1:])]
+    elapsed = perf_counter() - arrivals[0]
+    cpu = process_time() + child_cpu() - cpu_start
+    gaps = [b - a for start, end in zip(starts, starts[1:])
+            for a, b in zip(voice.times[start:end], voice.times[start + 1:end])]
+    print(f'short pacing cpu_pct={100 * cpu / elapsed:.2f} gaps_over_60ms={sum(g > .06 for g in gaps)} '
+          f'max_gap_ms={1000 * max(gaps, default=0):.1f}', flush=True)
     print('short burst packets', counts, flush=True)
     assert generated == items and len(counts) == len(items)
     if replay:
@@ -186,6 +193,10 @@ async def main():
         for name in ('memory.max', 'cpu.max'):
             if (root / name).exists():
                 print(name, (root / name).read_text().strip())
+        if '--require-plan' in sys.argv:
+            quota, period = map(int, (root / 'cpu.max').read_text().split())
+            assert quota > 0 and quota * 4 == period, 'CPU 25% 제한이 필요합니다.'
+            assert int((root / 'memory.max').read_text()) == 128 * 1024**2, '메모리 128MiB 제한이 필요합니다.'
         if '--profile' in sys.argv:
             await short_burst(profile=True)
             return
