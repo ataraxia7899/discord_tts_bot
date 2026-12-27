@@ -1,5 +1,6 @@
 """설정 복구, DM 차단, 명령 권한 및 채팅 전처리 회귀 테스트."""
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
@@ -51,6 +52,31 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(restored.get_guild_settings(1))
         restored.set_guild_settings(1, 777)
         self.assertEqual(self.load().get_guild_settings(1)['channel_id'], 777)
+
+    def test_restart_after_interrupted_replace_ignores_partial_files(self):
+        cfg = self.load()
+        cfg.set_guild_settings(1, 123)
+        stale = self.path.with_name('.settings.json.test.tmp')
+        stale.write_text('{"1":{"channel_id":456}}')
+        os.utime(stale, (1, 1))
+        with self.assertLogs('src.config', 'WARNING') as messages:
+            restored = self.load()
+        self.assertEqual(restored.get_guild_settings(1)['channel_id'], 123)
+        self.assertIn('1개', messages.output[0])
+        self.assertTrue(stale.exists())
+
+        # 백업 교체 후 본 파일을 바꾸기 직전에 저장 작업이 중단됐을 때도 기존 값을 보존합니다.
+        replace = os.replace
+
+        def interrupt(src, dest):
+            if dest == self.path:
+                raise InterruptedError()
+            replace(src, dest)
+
+        with patch('src.config.os.replace', side_effect=interrupt), self.assertRaises(SettingsSaveError):
+            restored.set_guild_settings(1, 456)
+        self.assertEqual(self.load().get_guild_settings(1)['channel_id'], 123)
+        self.assertEqual(json.loads(self.backup.read_bytes())['1']['channel_id'], 123)
 
     def test_bad_server_does_not_remove_other_servers(self):
         self.path.write_text(json.dumps({'null': {}, 'a': 1, '7': {'channel_id': '777',

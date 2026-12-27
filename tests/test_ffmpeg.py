@@ -184,6 +184,24 @@ class FFmpegTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await handler.play_audio(self.client, done))
             self.assertLessEqual(abs(len(packets) - len(self.client.packets)), 2)
 
+    async def test_long_tail_keeps_last_syllable_after_pause(self):
+        # 1.4초 발화, 0.8초 중간 쉼, 0.5초 약한 발화, 1.1초 끝 무음.
+        samples = array('h', [3500] * 33600 + [0] * 19200 + [500] * 12000 + [0] * 26400)
+        self.mp3 = subprocess.check_output([
+            handler.FFMPEG_EXECUTABLE, '-loglevel', 'error', '-f', 's16le', '-ar', '24000',
+            '-ac', '1', '-i', 'pipe:0', '-b:a', '48k', '-f', 'mp3', 'pipe:1',
+        ], input=samples.tobytes(), timeout=10)
+        self.release.set()
+        speech = Speech(10, NS(voice='test', rate='0', pitch='0', stream=self.stream), '긴 문장')
+        self.addAsyncCleanup(speech.close)
+        await speech.task
+        self.assertGreater(speech.size, 18000)
+        with patch('discord.voice_client.AudioPlayer', LocalPlayer):
+            self.assertTrue(await asyncio.wait_for(handler.play_audio(self.client, speech), 7))
+        self.assertGreater(speech.trace.trim_ms, 650)
+        self.assertTrue(2.65 <= speech.sound_end <= 2.85)
+        self.assertTrue(142 <= len(self.client.packets) <= 153)
+
     async def test_finished_audio_replays_identical_packets_without_ffmpeg_or_edge(self):
         # 앞에 300ms 무음이 있는 1초짜리 소리로 실제 인코딩과 캐시 경로를 확인합니다.
         self.mp3 = subprocess.check_output([

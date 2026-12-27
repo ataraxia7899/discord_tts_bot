@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+import shutil
 
 try:
     import resource
@@ -28,12 +29,18 @@ def limit_bytes():
     return int(raw) if raw.isdigit() and 0 < int(raw) < 2**60 else None
 
 
+CPU_FOLDERS = ('', 'cpu/', 'cpu,cpuacct/', 'cpuacct,cpu/')
+
+
+def cpu_counters():
+    return counters(*(f + 'cpu.stat' for f in CPU_FOLDERS))
+
+
 def cpu_info():
-    folders = ('', 'cpu/', 'cpu,cpuacct/', 'cpuacct,cpu/')
-    fields = counters(*(f + 'cpu.stat' for f in folders))
+    fields = cpu_counters()
     quota = read('cpu.max').split()
     if len(quota) != 2:
-        quota = [read(*(f + 'cpu.cfs_' + key + '_us' for f in folders)) for key in ('quota', 'period')]
+        quota = [read(*(f + 'cpu.cfs_' + key + '_us' for f in CPU_FOLDERS)) for key in ('quota', 'period')]
     limit = 'N/A'
     if all(v.isdigit() for v in quota) and int(quota[1]):
         limit = f'{100 * int(quota[0]) / int(quota[1]):.1f}%'
@@ -45,6 +52,24 @@ def cpu_info():
 
 def mib(value):
     return f'{value / 2**20:.1f} MiB' if value is not None else 'N/A'
+
+
+def disk_usage():
+    """설정 파일이 있는 파일시스템 기준. 호스팅 요금제의 별도 할당량은 알 수 없습니다."""
+    try:
+        return shutil.disk_usage('.')
+    except OSError:
+        return None
+
+
+def rss(pid):
+    try:
+        for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+            if line.startswith('VmRSS:'):
+                return int(line.split()[1]) * 1024
+    except (ValueError, IndexError, OSError):
+        pass
+    return None
 
 
 def peak_rss(child=False):
@@ -81,4 +106,6 @@ class Memory:
                    fields.get('file', fields.get('total_cache', fields.get('cache'))), working)
 
     def pressure(self, limit):
-        return bool(limit and self.working and self.working >= .85 * limit)
+        # 파일 캐시 세부 항목이 없으면 익명 메모리만으로도 압박을 확인할 수 있습니다.
+        usage = self.working if self.working is not None else self.anon
+        return bool(limit and usage and usage >= .85 * limit)

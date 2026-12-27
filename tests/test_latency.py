@@ -109,13 +109,49 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_complete_tail_record_is_required(self):
         from src.tts.streaming import last_sound
-        lines = b''.join((f'frame:{i} pts:{i * 576} pts_time:0\n'
-                          f'lavfi.astats.Overall.Peak_level={-18 if i in (3, 20) else -95}\n').encode()
-                         for i in range(36))
+        lines = (b'lavfi.silence_start=0\nlavfi.silence_end=0.072\n'
+                 b'lavfi.silence_start=0.504\nout_time_us=864000\nprogress=end\n')
         self.assertAlmostEqual(last_sound(lines, 44), .5105)
-        for broken in (lines[:-1], lines[:300], lines.replace(b'frame:9 ', b'frame:10 '),
-                       lines.replace(b'-95', b'nan'), lines.replace(b'-95', b'-10')):
+        for broken in (lines[:-1], lines[:30], lines.replace(b'end=0.072', b'end=0.604'),
+                       lines.replace(b'0.504', b'nan'), lines.replace(b'864000', b'300000'),
+                       lines.replace(b'progress=end', b'lavfi.silence_end=0.8\nprogress=end'),
+                       lines.replace(b'out_time', b'warning\nout_time')):
             self.assertIsNone(last_sound(broken, 44))
+
+    async def test_duplicate_inflight_generation_isolated_by_guild(self):
+        calls = []
+        gate = asyncio.Event()
+
+        async def stream(text, receive):
+            calls.append(text)
+            await gate.wait()
+            receive(b'complete')
+
+        with patch.object(self.engine, 'stream', stream):
+            a, b, c = [Speech(gid, self.engine, '반복') for gid in (1, 1, 2)]
+            await asyncio.sleep(0)
+            self.assertEqual(len(calls), 2)
+            gate.set()
+            await asyncio.wait_for(asyncio.gather(a.task, b.task, c.task), 1)
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(b.cache_hit)
+            self.assertEqual(b.chunks.get_nowait(), b'complete')
+
+    async def test_cancelled_follower_does_not_cancel_leader(self):
+        gate = asyncio.Event()
+
+        async def stream(text, receive):
+            await gate.wait()
+            receive(b'complete')
+
+        with patch.object(self.engine, 'stream', stream):
+            leader, follower = [Speech(1, self.engine, '취소') for _ in range(2)]
+            await asyncio.sleep(0)
+            await follower.close()
+            self.assertFalse(leader.task.done())
+            gate.set()
+            await asyncio.wait_for(leader.task, 1)
+            self.assertTrue(leader.complete)
 
     async def test_connection_timing(self):
         info = edge.EdgeTiming()
@@ -146,6 +182,22 @@ class DiagnosticsTests(unittest.TestCase):
             cache.maintain()
             self.assertFalse(cache._clips)
             self.assertEqual(cache.stats['expired'], 2)
+
+    def test_disk_compaction_keeps_lru_and_content(self):
+        cache = AudioCache()
+        self.addCleanup(cache.close)
+        for key in (b'a', b'b', b'c', b'd'):
+            cache.put(key, key * 4000)
+        cache.get(b'a')
+        initial = cache._file.seek(0, 2)
+        cache.discard(b'b')
+        self.assertLess(cache._file.seek(0, 2), initial)
+        self.assertEqual(list(cache._clips), [b'c', b'd', b'a'])
+        for key in (b'c', b'd', b'a'):
+            self.assertEqual(cache.get(key), key * 4000)
+            cache.discard(key)
+        self.assertEqual(cache.disk_bytes(), 0)
+        self.assertIsNone(cache._file)
 
     def test_cached_requires_eof(self):
         source = CachedOpusAudio(b'\x00\x01A\x00\x01B')

@@ -10,6 +10,7 @@ import logging
 from copy import deepcopy
 from pathlib import Path
 import tempfile
+import time
 import errno
 from threading import RLock
 from typing import Dict, Optional, Any
@@ -130,8 +131,21 @@ class Config:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
+    @staticmethod
+    def _check_interrupted_writes(path):
+        # 다른 인스턴스가 사용 중일 수 있어 오래된 임시 파일도 삭제하거나 복원하지 않습니다.
+        cutoff = time.time() - 86400
+        try:
+            count = sum(1 for file in path.parent.glob(f'.{path.name}.*.tmp')
+                        if not file.is_symlink() and file.is_file() and file.stat().st_mtime < cutoff)
+            if count:
+                logger.warning("하루 이상 지난 설정 임시 파일 %d개 발견. 원본과 백업만 사용합니다.", count)
+        except OSError:
+            logger.debug("설정 임시 파일 확인 불가")
+
     def _load_settings(self):
         path = Path(self.SETTINGS_FILE)
+        self._check_interrupted_writes(path)
         backup = path.with_name(path.name + '.bak')
         self._blocked = False
         original = None

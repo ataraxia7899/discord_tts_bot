@@ -190,6 +190,12 @@ class EdgeTTSEngine(TTSEngine):
                     info = request_info.get()
                     if info:
                         info.errors.append("FirstAudioDeadline")
+                        if info.attempts == 0:
+                            info.failure_phase = '공통대기' if info.cooldown else '슬롯대기'
+                        elif _cooldown_until > asyncio.get_running_loop().time():
+                            info.failure_phase = '공통대기'
+                        elif not info.failure_phase:
+                            info.failure_phase = '첫수신' if info.connected_at else '연결'
                 raise
 
     async def _attempts(self, text, target, budget):
@@ -255,9 +261,13 @@ class EdgeTTSEngine(TTSEngine):
                     if info:
                         if started:
                             info.interrupted_at = perf_counter() - request_start.get()
-                            info.failure_phase = '수신중'
+                            info.failure_phase = '수신유휴초과' if idle.expired() else '수신중'
+                        elif isinstance(error, NoAudioReceived):
+                            info.failure_phase = '빈응답'
+                        elif getattr(error, 'status', None):
+                            info.failure_phase = 'HTTP'
                         elif info.failure_phase != 'DNS':
-                            info.failure_phase = '첫수신' if info.connected_at or isinstance(error, NoAudioReceived) else '연결'
+                            info.failure_phase = '첫수신' if info.connected_at else '연결'
                     self._resolver = None
                     status = getattr(error, "status", None)
                     if info:
