@@ -30,7 +30,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/baseline"
           git archive HEAD^1 src bot.py | tar -x -C "$RUNNER_TEMP/baseline"
           profile() {
-            docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m "$@" -i discord-tts-bot:test python - --require-plan --profile < tests/paced_playback.py
+            docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -v "$PWD/tests/fixtures:/fixtures:ro" "$@" -i discord-tts-bot:test python - --require-plan --profile --korean /fixtures < tests/paced_playback.py
           }
           profile -v "$RUNNER_TEMP/baseline/src:/app/src:ro" -v "$RUNNER_TEMP/baseline/bot.py:/app/bot.py:ro" | tee "$RUNNER_TEMP/base.log"
           profile | tee "$RUNNER_TEMP/current.log"
@@ -40,11 +40,16 @@ jobs:
           test "$before" -gt 0
           test "$after" -gt 0
           test "$after" -le $((before * 12 / 10 + 100))
+          read -r old_delay old_cpu old_memory < <(awk '/^korean profile/ {print $3, $4, $5}' "$RUNNER_TEMP/base.log")
+          read -r new_delay new_cpu new_memory < <(awk '/^korean profile/ {print $3, $4, $5}' "$RUNNER_TEMP/current.log")
+          echo "Korean comparison delay_ms=$old_delay→$new_delay cpu_ms=$old_cpu→$new_cpu peak_bytes=$old_memory→$new_memory"
+          test "$new_delay" -le $((old_delay * 12 / 10 + 100))
+          test "$new_cpu" -le $((old_cpu * 13 / 10 + 150))
       - name: Check 10000 offline playbacks and real-time packet pacing
         run: |
           docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - --require-plan < tests/stress_playback.py &
           stress=$!
-          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -i discord-tts-bot:test python - --require-plan < tests/paced_playback.py &
+          docker run --rm --network none --cpus 0.25 --memory 128m --memory-swap 128m -v "$PWD/tests/fixtures:/fixtures:ro" -i discord-tts-bot:test python - --require-plan --korean /fixtures < tests/paced_playback.py &
           paced=$!
           for limits in "0.25 128m" "0.15 96m" "0.10 96m"; do
             read -r cpu memory <<< "$limits"

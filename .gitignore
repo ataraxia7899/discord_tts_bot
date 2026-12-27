@@ -39,6 +39,7 @@ guild_settings.json
 
 # TTS 생성 파일
 *.mp3
+!tests/fixtures/syllable-?.mp3
 *.wav
 tts_*.mp3
 

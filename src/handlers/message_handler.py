@@ -21,7 +21,9 @@ from src.utils.access import connection_issue
 logger = logging.getLogger(__name__)
 MAX_QUEUE_SIZE = 20
 FFMPEG_EXECUTABLE = imageio_ffmpeg.get_ffmpeg_exe()
-PLAYBACK_IDLE_TIMEOUT = 60.0
+PLAYBACK_IDLE_TIMEOUT = 15.0
+PLAYBACK_CHECK_INTERVAL = 1.0
+RECONNECT_GRACE = 3.0
 FFMPEG_SLOT = asyncio.Semaphore(1)
 NAME_INTERVAL = 10.0
 IDLE_TIMEOUT = 300
@@ -131,18 +133,31 @@ def get_tts_engine(guild_id: int, config: Config) -> EdgeTTSEngine:
     return tts_engines[guild_id]
 
 
-async def _wait_for_playback(finished: asyncio.Future, source) -> None:
-    """정상 재생 중에는 길이와 무관하게 기다립니다. 패킷마다 타이머를 만들지 않습니다."""
+async def _wait_for_playback(finished: asyncio.Future, source, client=None) -> None:
+    """긴 발화는 유지하고 연결 중단, 종료 콜백 누락, 패킷 정지를 구분합니다."""
     started = time.perf_counter()
+    disconnected = None
     remaining = PLAYBACK_IDLE_TIMEOUT
     while not finished.done():
-        done, _ = await asyncio.wait({finished}, timeout=remaining)
+        done, _ = await asyncio.wait({finished}, timeout=min(remaining, PLAYBACK_CHECK_INTERVAL))
         if done:
             break
-        last = source.last_packet or started
-        remaining = PLAYBACK_IDLE_TIMEOUT - (time.perf_counter() - last)
+        now = time.perf_counter()
+        remaining = PLAYBACK_IDLE_TIMEOUT - (now - (source.last_packet or started))
         if remaining <= 0:
             raise TimeoutError("음성 패킷 생성이 중단되었습니다.")
+        if client is not None:
+            if client.is_connected():
+                disconnected = None
+            elif disconnected is None:
+                disconnected = now
+            elif now - disconnected >= RECONNECT_GRACE:
+                raise ConnectionError("음성 연결 복구 대기 시간 초과")
+            # 정상 EOF와 플레이어 종료를 모두 확인한 경우만 콜백 누락으로 처리합니다.
+            if (source.finished is True and (client.source is not source or not client.is_playing())
+                    and now - (source.last_packet or started) >= PLAYBACK_CHECK_INTERVAL):
+                logger.warning("재생 종료 콜백 누락, 정상 EOF 확인")
+                return
     await finished
 
 
@@ -180,7 +195,7 @@ async def play_audio(voice_client: discord.VoiceClient, speech: Speech) -> bool:
             source = StreamingOpusAudio(speech, executable=FFMPEG_EXECUTABLE)
         source.clock = PacketClock()
         voice_client.play(source, after=after_callback)
-        await _wait_for_playback(finished, source)
+        await _wait_for_playback(finished, source, voice_client)
         if speech.opus is None:
             speech.onset = source.onset
         if source.last_packet and isinstance(speech.trace, PlaybackTrace):
@@ -264,7 +279,7 @@ async def _wait_connected(client, state: PlaybackState) -> bool:
     """일시적인 음성 연결 손실에는 discord.py의 자동 복구를 잠시 기다립니다."""
     if not client.is_connected():
         start = time.perf_counter()
-        await asyncio.to_thread(client.wait_until_connected, 3.0)
+        await asyncio.to_thread(client.wait_until_connected, RECONNECT_GRACE)
         logger.info("음성 연결 복구=%s 대기(ms)=%d", _in_channel(client, state),
                     round((time.perf_counter() - start) * 1000))
     return _in_channel(client, state)
@@ -338,6 +353,7 @@ async def play_tts_loop(guild_id: int, voice_client: discord.VoiceClient | None,
             if not current.size:
                 metrics.observe(current, None)
                 state.generation = state.pending = None
+                await current.close()
                 await _warn(state, "음성을 생성하지 못했어요. 잠시 후 다시 시도해주세요.")
                 continue
             if not await _wait_connected(voice_client, state):
@@ -601,9 +617,14 @@ def register_message_handler(bot) -> None:
         resumes += 1
         elapsed = round((time.monotonic() - disconnected_at) * 1000) if disconnected_at is not None else '-'
         disconnected_at = None
-        logger.info("Gateway 세션 복구 누적=%d 복구시간(ms)=%s", resumes, elapsed)
+        if resumes == 1 or resumes % 10 == 0 or elapsed == '-' or elapsed >= 2000:
+            logger.info("Gateway 세션 복구 누적=%d 복구시간(ms)=%s", resumes, elapsed)
         for guild in bot.guilds:
-            await check_audience(guild)
+            try:
+                await check_audience(guild)
+            except Exception as error:
+                logger.error("복구 후 채널 확인 실패: guild_id=%s, error=%s", guild.id, type(error).__name__)
+                await clear_playback(guild.id, guild.voice_client)
 
     @bot.event
     async def on_thread_member_remove(member):

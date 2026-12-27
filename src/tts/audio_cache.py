@@ -1,6 +1,6 @@
 """짧은 음성을 임시 파일 하나에 보관하는 크기 제한 LRU 캐시."""
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import logging
 import os
@@ -64,21 +64,31 @@ class AudioCache:
                 break
             self.stats['expired' if expired else 'pressure'] += 1
             self.discard(key)
-        if pressure and self._file:
-            try:
-                self._file.truncate(max((c.offset + c.length for c in self._clips.values()), default=0))
-            except OSError:
-                self.close()
 
     def discard(self, key: bytes | None) -> None:
         self._access.pop(key, None)
         clip = self._clips.pop(key, None)
         if not clip or self._file is None:
             return
+        if not self._clips:
+            self.close()
+            return
         try:
-            self._file.seek(clip.offset)
-            self._file.write(bytes(clip.length))
-            self._file.flush()
+            # 빈 슬롯을 마지막 항목으로 채우고 파일 끝을 돌려줍니다. LRU 순서는 유지합니다.
+            key, last = max(self._clips.items(), key=lambda pair: pair[1].offset)
+            if clip.offset < last.offset:
+                self._file.seek(last.offset)
+                data = self._file.read(last.length)
+                if len(data) != last.length or crc32(data) != last.checksum:
+                    self.stats['corrupt'] += 1
+                    self.close()
+                    return
+                self._file.seek(clip.offset)
+                self._file.write(data)
+                if clip.length > last.length:
+                    self._file.write(bytes(clip.length - last.length))
+                self._clips[key] = replace(last, offset=clip.offset)
+            self._file.truncate(max(c.offset + c.length for c in self._clips.values()))
         except OSError:
             self.close()
 
@@ -116,6 +126,7 @@ class AudioCache:
             return None
         if time.monotonic() - self._access[key] >= IDLE_SECONDS:
             self.stats['expired'] += 1
+            self.stats['miss'] += 1
             self.discard(key)
             return None
         try:
@@ -164,7 +175,10 @@ class AudioCache:
             self._file.seek(offset)
             self._file.write(data)
             if previous and previous.length > len(data):
-                self._file.write(bytes(previous.length - len(data)))
+                if all(c.offset < offset for c in self._clips.values()):
+                    self._file.truncate(offset + len(data))
+                else:
+                    self._file.write(bytes(previous.length - len(data)))
             self._file.flush()
             self._access[key] = time.monotonic()
             self.stats["opus" if opus else "mp3"] += 1

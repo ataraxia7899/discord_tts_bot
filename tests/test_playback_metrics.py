@@ -12,6 +12,10 @@ from src.tts.streaming import PacketClock, first_sound
 
 
 class MetricsTests(unittest.TestCase):
+    def test_korean_time_is_independent_of_server_timezone(self):
+        import bot
+        self.assertEqual(bot.KoreaFormatter().formatTime(NS(created=0)), '1970-01-01 09:00:00.000+09:00')
+
     def test_onset_uses_actual_packet_times_and_codec_delay(self):
         clock = PacketClock()
         with patch('src.tts.streaming.perf_counter', side_effect=[10.0, 10.02, 10.12, 10.14]):
@@ -53,6 +57,9 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(len(window), 1)
             self.assertEqual(window.maxlen, 128)
         self.assertEqual(stats.failed, 1)
+        self.assertEqual(list(stats.uncached), [.7])
+        self.assertIn('지연비율=', output)
+        self.assertIn('파일시스템 사용=', output)
 
     def test_cgroup_v1_throttling_and_unavailable_counters(self):
         with patch.object(metrics.Path, 'read_text', side_effect=[FileNotFoundError(), 'nr_throttled 17\n', '25000 100000']):
@@ -98,6 +105,16 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     await engine.stream('test', audio.append)
                     self.assertEqual(audio, [b'retry'])
+
+    async def test_throttle_delta_for_playback_only(self):
+        trace = metrics.PlaybackTrace()
+        with patch.object(metrics, 'cpu_counters', side_effect=[
+                {'nr_throttled': 7}, {'nr_throttled': 10}, {'nr_throttled': 12}]):
+            trace.monitor()
+            trace._check_cpu()
+            self.assertEqual(trace.throttled, 3)
+            trace.stop()
+            self.assertEqual(trace.throttled, 5)
 
     async def test_timer_released_on_stop(self):
         trace = metrics.PlaybackTrace()

@@ -10,6 +10,7 @@ Discord TTS Bot
 """
 import discord
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import hashlib
 import os
@@ -26,11 +27,26 @@ from src.commands import register_commands
 from src.handlers import register_message_handler, register_voice_handler
 from src.handlers.message_handler import clear_playback, playback_states
 
-# 로깅 설정
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+KST = timezone(timedelta(hours=9), 'KST')
+
+
+class KoreaFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        instant = datetime.fromtimestamp(record.created, KST)
+        return instant.strftime(datefmt) if datefmt else instant.isoformat(' ', timespec='milliseconds')
+
+
+def configure_logging():
+    handler = logging.StreamHandler()
+    handler.setFormatter(KoreaFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
+    # 복구 통계는 on_resumed에서 별도로 기록합니다.
+    logging.getLogger('discord.gateway').addFilter(
+        lambda record: record.levelno > logging.INFO or 'has successfully RESUMED session' not in record.getMessage()
+    )
+
+
+
 logger = logging.getLogger(__name__)
 logging.getLogger("discord.player").setLevel(logging.WARNING)
 
@@ -116,7 +132,7 @@ class TTSBot(commands.Bot):
 
 def main():
     """메인 함수"""
-    # 설정 로드
+    configure_logging()
     config = Config()
     
     # 봇 인스턴스 생성

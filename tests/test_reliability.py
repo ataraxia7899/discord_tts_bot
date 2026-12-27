@@ -415,6 +415,22 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 finished.set_result(None)
                 await waiter
 
+    async def test_missing_callback_only_recovers_after_eof(self):
+        finished = asyncio.get_running_loop().create_future()
+        source = NS(last_packet=handler.time.perf_counter(), finished=True)
+        client = NS(is_connected=lambda: True, source=None)
+        with patch.object(handler, 'PLAYBACK_CHECK_INTERVAL', .01):
+            await asyncio.wait_for(handler._wait_for_playback(finished, source, client), .3)
+        self.assertFalse(finished.done())
+
+    async def test_disconnected_playback_exits_before_encoder_timeout(self):
+        finished = asyncio.get_running_loop().create_future()
+        source = NS(last_packet=None, finished=False)
+        client = NS(is_connected=lambda: False)
+        with patch.object(handler, 'PLAYBACK_CHECK_INTERVAL', .01), patch.object(handler, 'RECONNECT_GRACE', .02):
+            with self.assertRaises(ConnectionError):
+                await asyncio.wait_for(handler._wait_for_playback(finished, source, client), .3)
+
     async def test_stalled_playback_times_out_after_last_packet(self):
         finished = asyncio.get_running_loop().create_future()
         source = NS(last_packet=handler.time.perf_counter())

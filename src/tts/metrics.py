@@ -10,7 +10,8 @@ import time
 
 from .edge_tts_engine import EdgeTiming
 from .audio_cache import audio_cache
-from .resources import Memory, counters, cpu_info, limit_bytes, mib, peak_rss, resource
+from .resources import (Memory, counters, cpu_counters, cpu_info, disk_usage, limit_bytes,
+                        mib, peak_rss, resource, rss)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,10 @@ class PlaybackTrace:
     mode: str = '일반'
     trim_tail: bool = False
     trim_ms: int = 0
+    read_wait: float = 0.0
+    throttled: int | None = None
+    ffmpeg_pid: int | None = None
+    peak_rss_pair: tuple = (None, None)
     prior_sound: float | None = None
     prior_packet: float | None = None
     sound_at: float | None = None
@@ -73,6 +78,7 @@ class PlaybackTrace:
         self.memory_before = memory_usage()
         self.play_start = time.perf_counter()
         self.cpu_start = cpu_time()
+        self._cpu_count = cpu_counters().get('nr_throttled')
         self._sample_at = loop.time()
         self._loop = loop
         self._next = loop.time() + 0.1
@@ -82,17 +88,26 @@ class PlaybackTrace:
         now = self._loop.time()
         self.lag = max(self.lag, now - self._next)
         if now >= self._sample_at:
+            self._check_cpu()
             usage = memory_usage() or 0
             if usage > self.memory_sample:
                 self.memory_sample = usage
                 if usage > metrics.memory_peak:
                     self.memory_parts = Memory.sample(usage)
+                    self.peak_rss_pair = (rss('self'), rss(self.ffmpeg_pid) if self.ffmpeg_pid else None)
             self._sample_at = now + 1
         self._next = now + 0.1
         self._timer = self._loop.call_at(self._next, self._tick)
 
+    def _check_cpu(self):
+        if self._cpu_count is not None:
+            count = cpu_counters().get('nr_throttled')
+            if count is not None:
+                self.throttled = max(0, count - self._cpu_count)
+
     def stop(self):
         self._timer.cancel()
+        self._check_cpu()
         self.lag = max(self.lag, self._loop.time() - self._next)
 
 
@@ -126,10 +141,13 @@ def log_item(sequence, speech, first_packet, clock):
     extra = f" 끝단축={trace.trim_ms}{gaps}" if trace.trim_ms or gaps else ''
     if (delay is not None and delay < 1.5 and not edge.errors and not edge.cooldown
             and trace.lag < .06 and clock and not clock.late and edge.recovery is None):
-        logger.info("TTS #%d %s 성공 캐시=%s 첫패킷=%s 발음추정=%s Edge첫수신=%s CPU=%s%s",
-                    sequence, trace.mode, cache, ms(delay), ms(onset),
-                    ms(first - request if first and request else None), usage, extra)
+        log = logger.debug if cache == 'Opus' and delay < .1 and not gaps else logger.info
+        log("TTS #%d %s 성공 캐시=%s 첫패킷=%s 발음추정=%s Edge첫수신=%s CPU=%s%s",
+            sequence, trace.mode, cache, ms(delay), ms(onset),
+            ms(first - request if first and request else None), usage, extra)
         return
+    extra += (f" 출력대기최대={ms(trace.read_wait)}"
+              f" 구간CPU제한={trace.throttled if trace.throttled is not None else 'N/A'}")
     logger.info(
         'TTS #%d %s %s 캐시=%s 끝무음검사=%s (ms) 합성전=%s 요청전=%s Edge첫수신=%s 버퍼=%s '
         '입장=%s 앞문장잔여=%s FFmpeg대기=%s 인코딩=%s 첫패킷=%s 발음추정=%s '
@@ -172,7 +190,11 @@ def distribution(values):
 class PlaybackMetrics:
     def __init__(self):
         self.total = self.hits = self.opus = self.failed = 0
-        self.late = self.early_late = 0
+        self.late = self.early_late = self.wait_late = self.intervals = 0
+        self.uncached = deque(maxlen=128)
+        self.peak_rss_pair = (None, None)
+        self.previous_disk = None
+        self.memory_history = deque(maxlen=60)
         self.errors = Counter()
         self.retries = self.recovered = 0
         self.onsets = deque(maxlen=128)
@@ -196,6 +218,8 @@ class PlaybackMetrics:
 
     def observe(self, speech, first_packet: float | None, clock=None) -> None:
         if clock is not None:
+            self.intervals += max(0, clock.count - 1)
+            self.wait_late += clock.wait_late
             self.late += clock.late
             self.early_late += clock.early_late
             self.max_gap = max(self.max_gap, clock.max_gap)
@@ -223,10 +247,12 @@ class PlaybackMetrics:
             if speech.trace.memory_sample > self.memory_peak:
                 self.peak_parts = speech.trace.memory_parts or Memory(None, None, None)
                 self.memory_peak = speech.trace.memory_sample
+                self.peak_rss_pair = trace.peak_rss_pair
         current = memory_usage()
         if current is not None and current > self.memory_peak:
             self.memory_peak = current
             self.peak_parts = Memory.sample(current)
+            self.peak_rss_pair = (rss("self"), None)
         self.hits += int(speech.cache_hit)
         self.opus += int(speech.opus is not None)
         if first_packet is None or not speech.complete:
@@ -244,6 +270,8 @@ class PlaybackMetrics:
             self.wait.append(speech.started - speech.received)
             self.total_delay.append(first_packet - speech.received)
             self.by_mode[speech.trace.mode].append(first_packet - speech.received)
+            if speech.trace.mode == '일반' and not speech.cache_hit:
+                self.uncached.append(first_packet - speech.received)
             if speech.first_audio is not None:
                 self.generation.append(speech.first_audio - speech.started)
             if speech.encoder_started is not None:
@@ -261,6 +289,21 @@ class PlaybackMetrics:
             trend = current - self.baseline if current is not None else None
             before = audio_cache.disk_bytes()
             pressure = memory.pressure(limit)
+            if limit and current is not None and memory.working is None and current >= .90 * limit:
+                pressure = True
+            if current is not None:
+                self.memory_history.append((now, current))
+            trend_window = 'N/A'
+            if len(self.memory_history) > 1:
+                t0, initial = self.memory_history[0]
+                t1, latest = self.memory_history[-1]
+                trend_window = f'{mib(latest - initial)}/{(t1 - t0)/60:.0f}분'
+            disk = disk_usage()
+            disk_delta = None
+            if disk:
+                if self.previous_disk is not None:
+                    disk_delta = disk.used - self.previous_disk
+                self.previous_disk = disk.used
             audio_cache.maintain(pressure)
             change = memory.working - self.pressure_baseline if (
                 self.pressure_baseline is not None and memory.working is not None) else None
@@ -273,6 +316,12 @@ class PlaybackMetrics:
                 {k: mean_ms(v) for k, v in self.by_request.items()},
                 mib(start), mib(current), f'{self.idle_cpu:.1f}%' if self.idle_cpu is not None else 'N/A',
                 mib(before), mib(audio_cache.disk_bytes()), mib(change))
+            logger.info(
+                '캐시제외일반 평균(ms)=%s(%d건) 지연비율=%.2f%%(%d/%d) 출력대기40ms이상동반=%d '
+                '메모리추이=%s 최대표본동시RSS Python=%s FFmpeg=%s 파일시스템 사용=%s 전체=%s 증감=%s',
+                mean_ms(self.uncached), len(self.uncached), 100 * self.late / max(1, self.intervals),
+                self.late, self.intervals, self.wait_late, trend_window, *map(mib, self.peak_rss_pair),
+                mib(disk.used if disk else None), mib(disk.total if disk else None), mib(disk_delta))
             delta = 'N/A'
             if throttled.isdigit():
                 if self.previous_throttled is not None:
